@@ -46,8 +46,11 @@ class PathResult:
 class Planner:
     UNKNOWN_PENALTY = 0.25
     INACTIVE_TRAP_PENALTY = 3.0
-    BALL_DANGER_PENALTY = 32.0
-    BALL_CORRIDOR_PENALTY = 3.0
+    # Any crossing of the mouse's path and a rolling ball's path this turn
+    # is a 75-damage hit. Price it so A* always detours when an alternative
+    # exists, regardless of how short the detour is.
+    BALL_DANGER_PENALTY = 250.0
+    BALL_CORRIDOR_PENALTY = 6.0
 
     def __init__(self, memory: MapMemory, first_turn_steps: int = 5, *,
                  deadline: Optional[float] = None) -> None:
@@ -56,7 +59,18 @@ class Planner:
                        if mid in memory.last_positions}
         self.deadline = deadline
         self.first_turn_steps = first_turn_steps
-        self._danger: set[Vec] = memory.danger_cells_next_turn()
+        # ``_danger`` is the union of every cell a ball can occupy or sweep
+        # *this* turn: current cell, predicted next cell, and the whole
+        # corridor the ball traverses at ``ball_speed``. The rules count
+        # any crossing in the same turn as a hit, so the swept corridor is
+        # the correct danger set, not just the endpoint.
+        swept: set[Vec] = set(memory.danger_cells_next_turn())
+        for ball in list(memory.balls) + list(memory.predicted_balls):
+            swept.add(ball.position)
+            if ball.direction:
+                path, _ = memory._roll(ball, memory.ball_speed)
+                swept.update(path)
+        self._danger: set[Vec] = swept
         self.escape_lanes: dict[Vec, Vec] = {}
         for ball in memory.balls + memory.predicted_balls:
             if ball.direction:
@@ -88,6 +102,39 @@ class Planner:
                 return True
         return False
 
+    def is_dead_end_unknown(self, cell: Vec) -> bool:
+        if cell in self.mem.passable or cell in self.mem.walls:
+            return False
+        open_dirs = 0
+        known_passable = 0
+        unknown_neighbours = 0
+        for dx, dy in DIRS:
+            nb = (cell[0] + dx, cell[1] + dy)
+            if not self.mem.in_bounds(nb) or nb in self.mem.walls:
+                continue
+            open_dirs += 1
+            if nb in self.mem.passable:
+                known_passable += 1
+            elif nb not in self.mem.spawn_cells:
+                unknown_neighbours += 1
+        if open_dirs <= 1:
+            return True
+        # Two open sides but neither is known passable and both are unknown:
+        # a blind pocket -- skip it. Only allow if one side is known passable
+        # (a real corridor mouth) or the cell touches a walked cell.
+        if known_passable == 0 and unknown_neighbours >= 2:
+            return True
+        # Two open sides, neither known passable, but only one unknown
+        # neighbour means the other side is a spawn cell or out of bounds:
+        # still a dead end.
+        if known_passable == 0 and unknown_neighbours <= 1:
+            return True
+        return False
+
+    def dash_path_safe(self, cells: list[Vec]) -> bool:
+        """A dash may only travel over ground the squad has actually seen."""
+        return all(c in self.mem.passable for c in cells)
+
     def risk_cost(self, cell: Vec, cautious: bool, fragile: bool = False) -> float:
         cost = 0.0
         if cell in self.mem.suspect:
@@ -101,17 +148,19 @@ class Planner:
         return cost
 
     def _step_cost(self, cell: Vec, depth: int, cautious: bool, fragile: bool = False,
-                   penalized: Optional[set[Vec]] = None) -> float:
+                   penalized: Optional[set[Vec]] = None,
+                   danger_horizon: Optional[int] = None) -> float:
         cost = 1.0
         if cell not in self.mem.passable:
             cost += self.UNKNOWN_PENALTY
+            # Dead-end unknowns cost almost as much as a wall: A* should
+            # prefer a longer known corridor over poking a pocket.
+            if self.is_dead_end_unknown(cell):
+                cost += 2.5
         if cell in self.mem.traps:
             cost += self.INACTIVE_TRAP_PENALTY
             info = self.mem.traps[cell]
             if info.reactivate_turn is not None:
-                # Soft escalation as reactivation approaches (the cell is
-                # hard-blocked only once active / next-turn, see is_blocked):
-                # prefer detours early instead of crossing at the last tick.
                 turns_left = info.reactivate_turn - self.mem.turn_no
                 if 0 < turns_left <= 4:
                     cost += (5 - turns_left) * 4.0
@@ -121,13 +170,10 @@ class Planner:
             cost += 12.0
         if self.active_heat:
             cost += self.active_heat.get(cell, 0.0)
-        # Apply cautious/fragile unwalked penalties at all depths so A* never
-        # backtracks along walked cells to push unwalked cells past a cutoff.
-        cost += self.risk_cost(
-            cell,
-            cautious,
-            fragile,
-        )
+        cost += self.risk_cost(cell, cautious, fragile)
+        horizon = self.first_turn_steps if danger_horizon is None else danger_horizon
+        if depth <= horizon and cell in self._danger:
+            cost += self.BALL_DANGER_PENALTY
         return cost
 
     # -- A* --------------------------------------------------------------------
@@ -136,7 +182,9 @@ class Planner:
                   max_expansions: int = 20000,
                   avoid_endpoints: Optional[set[Vec]] = None,
                   penalized_cells: Optional[set[Vec]] = None,
-                  avoid_traps: bool = True) -> Optional[PathResult]:
+                  avoid_traps: bool = True,
+                  step_limit: Optional[int] = None) -> Optional[PathResult]:
+        horizon = step_limit if step_limit is not None else self.first_turn_steps
         if start == goal:
             return PathResult([], 0)
         if self.is_blocked(goal, start=start, goal=goal, turn=turn, avoid_traps=avoid_traps):
@@ -149,7 +197,7 @@ class Planner:
         # like an unseen step there (including cautious/fragile penalty), and
         # break ties towards the goal so A* does not flood a huge rectangle.
         extra = 4.5 if fragile else (2.5 if cautious else 0.0)
-        weight = (1.0 + self.UNKNOWN_PENALTY + extra
+        weight = (1.0 + min(2.0, self.UNKNOWN_PENALTY + extra)
                   if distance(start, goal) > 40 else 1.0)
 
         # Bound the search so an unreachable goal cannot burn the whole
@@ -202,7 +250,8 @@ class Planner:
                 if self.is_blocked(nb, start=start, goal=goal, turn=turn,
                                    avoid_traps=avoid_traps):
                     continue
-                ng = g + self._step_cost(nb, depth_of[cur] + 1, cautious, fragile, penalized_cells)
+                ng = g + self._step_cost(nb, depth_of[cur] + 1, cautious, fragile,
+                                         penalized_cells, danger_horizon=horizon)
                 if ng < g_score.get(nb, float("inf")) - 1e-9:
                     g_score[nb] = ng
                     depth_of[nb] = depth_of[cur] + 1
@@ -226,7 +275,8 @@ class Planner:
         prefix is shortened (the server would shorten a conflicting route
         anyway, but doing it ourselves keeps behaviour predictable).
         """
-        full = self.find_path(start, goal, turn, avoid_traps=avoid_traps)
+        full = self.find_path(start, goal, turn, step_limit=step_limit,
+                              avoid_traps=avoid_traps)
         if full is None:
             return None
         if full.steps == 0:

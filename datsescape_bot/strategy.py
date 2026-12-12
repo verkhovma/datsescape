@@ -110,26 +110,31 @@ class Strategy:
 
     @staticmethod
     def _best_threat(mouse: Mouse, enemies: list[Enemy]) -> Optional[tuple[int, Vec, Enemy]]:
-        """Strongest plausible incoming dash: (damage, incoming_dir, enemy)."""
         if mouse.immunity_turns > 0:
-            return None  # spawn-exit immunity: enemy attacks cannot hurt us
+            return None
         best: Optional[tuple[int, Vec, Enemy]] = None
         best_score = -1e9
         for e in enemies:
-            if e.dash_cooldown > 0:
-                continue  # this enemy cannot dash this turn (live field)
+            # Cooldown 0 = can dash this turn; cooldown 1 = can dash next
+            # turn. Both are threats worth facing; higher cooldowns are not.
+            if e.dash_cooldown > 1:
+                continue
             delta = sub(mouse.position, e.position)
             if delta == (0, 0):
                 continue
             reach = e.boosted_dash_range if e.cheese else e.dash_range
             if distance(e.position, sub(mouse.position, e.facing)) > reach:
                 continue
-            # The enemy must be able to see us: we are in its front hemisphere.
             if e.facing[0] * delta[0] + e.facing[1] * delta[1] < 0:
                 continue
             incoming = e.facing
             dmg = damage_for(incoming, mouse.facing)
+            # A cooldown-1 enemy cannot hit *this* turn, so its damage is 0
+            # for the "will we be hit" purpose. But facing it now is free
+            # and saves 30 damage next turn.
             score = dmg * 10 - (abs(delta[0]) + abs(delta[1]))
+            if e.dash_cooldown == 1:
+                score -= 50  # still a threat, but this turn's damage is 0
             if score > best_score:
                 best_score = score
                 best = (dmg, incoming, e)
@@ -157,6 +162,18 @@ class Strategy:
                     continue  # keep spawn protection and healing supplies;
                     # farm may still spend immunity, but only on a lethal
                     # plan or a laden target (see plan gates below)
+                if self._is_fragile_guard(mouse, arena) and mouse.dash_cooldown == 0:
+                    # A fragile mouse may still dash if the target cannot
+                    # counter-kill it (e.g. enemy cooldown > 0 and we have
+                    # immunity). Otherwise keep it out of the front line.
+                    counter_kills = (
+                        enemy.dash_cooldown == 0
+                        and mouse.immunity_turns == 0
+                        and "armor" not in mouse.equipment
+                        and damage_for(enemy.facing, mouse.facing) >= mouse.hp
+                    )
+                    if counter_kills:
+                        continue
                 if mouse.dash_cooldown > 0:
                     continue  # live server field dashCooldown forbids the dash
                 if mouse.id in returning or mouse.id in self.memory.in_spawn:
@@ -171,6 +188,12 @@ class Strategy:
                 if result is None:
                     continue
                 if any(c in planner._danger for c in result.cells):
+                    continue
+                # Dash over unknown cells gets truncated by the server and
+                # then the target is no longer in front of the head: the
+                # dash misses, cheese is lost, cooldown starts. Only fire
+                # over ground we have walked or seen.
+                if not planner.dash_path_safe(result.cells):
                     continue
                 boost = False
                 if result.steps > mouse.dash_range:
@@ -386,19 +409,15 @@ class Strategy:
 
     def _is_fragile_guard(self, mouse: Mouse, arena: Arena,
                           lead_id: Optional[str] = None) -> bool:
-        """True when a wounded mouse in farm mode must stay on walked cells."""
-        if not self.farm or mouse.hp > 50 or "cap" in mouse.equipment:
+        """True when a mouse must stay on already-walked cells.
+
+        Any mouse at or below 50 HP without a cap dies to a hatch (50)
+        or a ball (75). This is not farm-only: the non-farm path also
+        loses 50-HP mice to hatches at the same rate.
+        """
+        if mouse.hp > 50 or "cap" in mouse.equipment:
             return False
-        if len(self.memory.walked) <= len(arena.mice) + 2 and mouse.id not in self._trap_hit_until:
-            return False  # still at initial spawn before any corridor is walked
-        if mouse.id in self._trap_hit_until:
-            return True
-        if any((m.hp > 50 or "cap" in m.equipment) for m in arena.mice):
-            return True
-        max_hp = max(m.hp for m in arena.mice)
-        if mouse.hp < max_hp:
-            return True
-        return len(arena.mice) >= 2 and lead_id is not None and mouse.id != lead_id
+        return True
 
     @staticmethod
     def _select_vanguards(arena: Arena, center: Optional[Vec]) -> tuple[Optional[Mouse], set[str]]:
@@ -407,11 +426,13 @@ class Strategy:
             return None, set()
         healthy_empty = [
             m for m in arena.mice
-            if not m.coins and ("cap" in m.equipment or m.hp > 50)
+            if not m.coins and (m.hp > 50 or "cap" in m.equipment)
+            and m.id not in self._trap_hit_until
         ]
         pool = healthy_empty or [
-            m for m in arena.mice if ("cap" in m.equipment or m.hp > 50)
-        ] or list(arena.mice)
+            m for m in arena.mice if (m.hp > 50 or "cap" in m.equipment)
+            and m.id not in self._trap_hit_until
+        ] or [m for m in arena.mice if m.id not in self._trap_hit_until] or list(arena.mice)
         pool.sort(key=lambda m: (
             "cap" not in m.equipment,
             m.coins > 0,
@@ -615,8 +636,16 @@ class Strategy:
         Search known corridors first and probe only the final unknown cell.
         """
         start = mouse.position
-        if fragile_guard or (mouse.hp <= 50 and mouse.id in self._trap_hit_until):
-            return None  # wounded after a trap hit: stay on tested cells
+        if fragile_guard:
+            return self._follow_walked(mouse, goal, planner, turn, reserved)
+        if mouse.hp <= 50 and mouse.id in self._trap_hit_until:
+            # Recently trapped and fragile: do not probe *unknown* cells,
+            # but still move along known corridors toward the goal.
+            walked = self._follow_walked(mouse, goal, planner, turn, reserved)
+            if walked:
+                return walked
+            # fall through: BFS below, but only expand into known passable
+            # cells (unknown expansion is suppressed later).
         pending = self._frontiers.pop(mouse.id, None)
         previous: dict[Vec, Vec] = {}
         risk = {start: 0.0}
@@ -631,6 +660,7 @@ class Strategy:
         retracing: set[Vec] = set()
         cautious = start in planner.cautious_starts
         fragile = start in planner.fragile_starts
+        known_only = (mouse.hp <= 50 and mouse.id in self._trap_hit_until)
         depth_limit = 95 if self.farm else 50
         visited_limit = 7500 if self.farm else 3500
         queue = deque([(start, 0)])
@@ -665,6 +695,10 @@ class Strategy:
                     continue
                 if p in reserved:
                     continue
+                if planner.is_dead_end_unknown(p):
+                    continue  # skip pocket unknowns                
+                if known_only and p not in self.memory.passable:
+                    continue
                 # Re-scoring only the next few steps favours the safe corridor
                 # behind us at BOTH ends. Keep making measurable progress toward
                 # the same frontier, still checking obstacles and danger each tick.
@@ -679,8 +713,20 @@ class Strategy:
                     continue
                 overlap = sum(max(0, 12-distance(p, other)) for other in assignments)
                 decay = 0.22 if self.farm else 0.46
+                centre_bonus = 0.0
+                c = self.memory.resolve_center_goal()
+                if c is not None:
+                    centre_bonus = max(0.0, 30.0 - distance(p, c)) * 0.3
+                commit_bonus = 0.0
+                if pending and turn - pending[2] <= 3:
+                    prev_target = pending[0]
+                    if p == prev_target:
+                        commit_bonus = 10.0
+                    elif distance(p, prev_target) <= 4:
+                        commit_bonus = 5.0
                 score = (2.4*gain - decay*(depth+1) - 1.5*overlap
-                         - risk[p] - 0.85 * planner.active_heat.get(p, 0.0))
+                         - risk[p] - 0.85 * planner.active_heat.get(p, 0.0)
+                         + centre_bonus + commit_bonus)
                 if self.farm and gain <= 0:
                     score -= 18.0
                 if p == goal:
@@ -742,7 +788,7 @@ class Strategy:
                 reserved: set[Vec]) -> Optional[list[Vec]]:
         """Move the squad clockwise together. Look ahead around corridor bends."""
         start = mouse.position
-        radius = min(arena.size) / 2 - 19
+        radius = 0.20 * (min(arena.size) / 2)
         r = max(1.0, math.dist(start, center))
         tangent = (-(start[1]-center[1])/r, (start[0]-center[0])/r)
         nearby = [e for e in arena.enemies if e.immunity_turns <= 1
@@ -788,7 +834,9 @@ class Strategy:
                 if not prefix:
                     continue
                 end = prefix[-1]
-                score = 1.5*min(along, 18) - 1.9*radial - .48*len(cells) - penalty
+                to_centre = math.dist(start, center) - math.dist(end, center)
+                score = (1.5*min(along, 18) - 1.9*radial - .48*len(cells)
+                         - penalty + 0.8*to_centre)
                 if not focus:
                     if continuing and not penalty:
                         score += 60
@@ -958,9 +1006,11 @@ class Strategy:
                         round(cy + math.sin(theta) * dist))
             theta = theta0 + offset
             if self.farm:
-                dist = 0.0 if cur_dist <= 45 else min(0.18 * radius, 0.35 * cur_dist)
+                # Pull strongly toward the middle: every recorded ball death
+                # was on the outer band, and the exit is central.
+                dist = 0.0 if cur_dist <= 30 else min(0.10 * radius, 0.35 * cur_dist)
             else:
-                dist = min(0.45 * radius, 0.55 * cur_dist)
+                dist = 0.0 if cur_dist <= 25 else min(0.12 * radius, 0.55 * cur_dist)
             return (round(cx + math.cos(theta) * dist),
                     round(cy + math.sin(theta) * dist))
         return (mouse.position[0] + sector[0] * 18,
@@ -973,10 +1023,11 @@ class Strategy:
         """Step into an unknown cell adjacent to known passable territory.
 
         BFS stays inside known passable cells (bounded), then scores the
-        unknown neighbours of visited cells by sector alignment and
-        distance.  This is how a mouse finds the one real exit out of a
-        spawn pocket instead of repeatedly trying blind sector targets
-        through walls the planner merely assumes are passable.
+        unknown neighbours of visited cells by sector alignment, distance,
+        and closeness to the map centre. Pocket unknowns (only one open
+        neighbour) are skipped, and a candidate that continues the previous
+        frontier is boosted so the mouse finishes one branch before trying
+        another.
         """
         start = mouse.position
         if start not in self.memory.passable or planner.out_of_time():
@@ -984,6 +1035,8 @@ class Strategy:
         if fragile_guard or (mouse.hp <= 50 and mouse.id in self._trap_hit_until):
             return None  # one more hatch (50) kills: do not probe unknown cells
         turn = arena.turn_no
+        centre = self.memory.resolve_center_goal()
+        pending = self._frontiers.get(mouse.id)
         visited: set[Vec] = {start}
         queue: deque[tuple[Vec, int]] = deque([(start, 0)])
         candidates: dict[Vec, float] = {}
@@ -1002,15 +1055,44 @@ class Strategy:
                         visited.add(nb)
                         queue.append((nb, dist + 1))
                 elif nb not in self.memory.spawn_cells and nb not in reserved_endpoints:
+                    if planner.is_dead_end_unknown(nb):
+                        continue  # single unknown pocket: skip
                     delta = sub(nb, mouse.position)
                     align = sector[0] * delta[0] + sector[1] * delta[1]
-                    unknown_n = sum(
-                        1 for ddx, ddy in ((1, 0), (-1, 0), (0, 1), (0, -1))
-                        if (nb[0] + ddx, nb[1] + ddy) not in self.memory.passable
-                        and (nb[0] + ddx, nb[1] + ddy) not in self.memory.walls)
+                    # Count the *open* neighbours of the candidate. A cell
+                    # with many unknown neighbours but few known-passable
+                    # ones is a pocket, not a corridor: penalise, do not bonus.
+                    open_n = 0
+                    known_n = 0
+                    for ddx, ddy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                        q = (nb[0] + ddx, nb[1] + ddy)
+                        if q in self.memory.walls or not self.memory.in_bounds(q):
+                            continue
+                        open_n += 1
+                        if q in self.memory.passable:
+                            known_n += 1
+                    pocket_pen = 0.0
+                    if known_n == 0:
+                        pocket_pen += 5.0
+                    elif open_n - known_n >= 3 and known_n <= 1:
+                        pocket_pen += 2.5
                     goal_dist = abs(nb[0] - goal[0]) + abs(nb[1] - goal[1])
+                    centre_bonus = 0.0
+                    if centre is not None:
+                        centre_bonus = max(0.0, 35.0 - distance(nb, centre)) * 0.55
+                    commit_bonus = 0.0
+                    if pending is not None:
+                        prev_target, prev_len, prev_turn = pending
+                        if turn - prev_turn <= 3:
+                            if distance(nb, prev_target) <= 4:
+                                commit_bonus = 9.0
+                            elif (nb[0] - mouse.position[0]) * (prev_target[0] - mouse.position[0]) \
+                                    + (nb[1] - mouse.position[1]) * (prev_target[1] - mouse.position[1]) > 0:
+                                commit_bonus = 4.0
                     score = (-goal_dist * 0.55 + align * 0.25
-                             - (dist + 1) * 0.35 + unknown_n * 0.8
+                             - (dist + 1) * 0.35
+                             + min(known_n, 3) * 1.2 - pocket_pen
+                             + centre_bonus + commit_bonus
                              - planner.active_heat.get(nb, 0.0))
                     if score > candidates.get(nb, -1e18):
                         candidates[nb] = score
@@ -1018,22 +1100,26 @@ class Strategy:
         trail = self._recent.get(mouse.id, [])
         fallback: Optional[tuple[Vec, list[Vec]]] = None
         for _score, target in sorted(((s, c) for c, s in candidates.items()),
-                                     reverse=True)[:4]:
+                                     reverse=True)[:6]:
             if bad and turn < bad[1] and distance(target, bad[0]) <= 3:
-                continue  # recently abandoned goal: do not re-pick it
+                continue
+            if planner.is_dead_end_unknown(target):
+                continue
+            if target in reserved_endpoints:
+                continue
             result = planner.find_path(mouse.position, target, turn)
             if result is not None and result.steps > 0:
                 prefix = self._prefix(result.cells, mouse.speed, reserved_endpoints)
                 if prefix:
                     if len(trail) >= 2 and prefix[0] == trail[-2] and fallback is None:
-                        # First step reverses back into the previous cell:
-                        # keep as fallback, prefer another frontier cell.
                         fallback = (target, prefix)
                         continue
                     self._explore_targets[mouse.id] = (target, turn)
+                    self._frontiers[mouse.id] = (target, result.steps, turn)
                     return prefix
         if fallback is not None:
             self._explore_targets[mouse.id] = (fallback[0], turn)
+            self._frontiers[mouse.id] = (fallback[0], len(fallback[1]), turn)
             return fallback[1]
         return None
 
@@ -1049,9 +1135,38 @@ class Strategy:
         if self.memory.size:
             sector = direction_toward(sub(goal, mouse.position))
         if fragile_guard:
+            # A 50-HP mouse without cheese is one hatch from death. Look for
+            # any known cheese on a walked cell before moving along walked
+            # cells toward the goal.
+            has_cheese_visible = False
+            if mouse.hp <= 50 and mouse.cheese == 0:
+                cheese_positions = [
+                    pos for pos, info in self.memory.resources.items()
+                    if info.kind == "cheese" and pos in self.memory.walked
+                ]
+                if cheese_positions:
+                    has_cheese_visible = True
+                    cheese_positions.sort(key=lambda p: distance(p, mouse.position))
+                    for pos in cheese_positions[:2]:
+                        route = self._follow_walked(mouse, pos, planner, turn,
+                                                    reserved_endpoints)
+                        if route:
+                            return route
+            # No visible cheese: keep exploring, but only over already-walked
+            # or spawn-safe cells. Standing still wastes the mouse and the
+            # squad's map coverage. Prefer the centre so a fresh scout can
+            # bring cheese, and avoid pocket frontiers.
             walk_route = self._follow_walked(mouse, goal, planner, turn, reserved_endpoints)
             if walk_route:
                 return walk_route
+            # Nothing walked nearby: take one cautious step toward the centre
+            # over a cell that is at least known passable (not unknown).
+            safe_step = self._safe_step(mouse, planner,
+                                        self.memory.resolve_center_goal(),
+                                        turn, reserved_endpoints,
+                                        fragile_guard=False)
+            if safe_step and all(c in self.memory.passable for c in safe_step):
+                return safe_step
             return None
         frontier = self._frontier_explore(mouse, arena, planner, sector, goal,
                                           reserved_endpoints,
@@ -1169,8 +1284,8 @@ class Strategy:
             for dx, dy in ((lane[1], -lane[0]), (-lane[1], lane[0])) if lane else DIRS:
                 p = (start[0]+dx, start[1]+dy)
                 if (p in self.memory.passable and p not in reserved and p not in planner._danger
-                        and p not in self.memory.suspect and not planner.is_blocked(
-                            p, start=start, goal=p, turn=turn)):
+                        and (p in self.memory.walked or p not in self.memory.suspect)
+                        and not planner.is_blocked(p, start=start, goal=p, turn=turn)):
                     candidates.append(((0 if p in self.memory.walked else 1,
                                         0 if lane else 1), p))
             if candidates:
@@ -1345,11 +1460,16 @@ class Strategy:
                 if not m.coins and turns_left > 4:
                     continue
                 planner.active_heat = self._heat_for(m.id)
+                # Claimed exits are still valid targets: the server resolves
+                # endpoint contention by shortening the loser by one step,
+                # which costs less than routing everyone to a worse exit.
+                # Prefer unclaimed exits only as a tie-breaker.
                 choices = sorted(self.memory.exits or {center}, key=lambda p: (
-                    p in claimed_exits, distance(m.position, p), p))
+                    0 if p not in claimed_exits else 1,
+                    distance(m.position, p), p))
                 route = None
                 for p in choices:
-                    if route and (p in claimed_exits or distance(m.position, p) >= route.steps):
+                    if route and (distance(m.position, p) >= route.steps + 2):
                         break
                     recent_pen = (set(self._recent.get(m.id, [])[:-1])
                                   if m.id in self._escape_until else None)
@@ -1591,6 +1711,10 @@ class Strategy:
                                        fragile_guard=fragile_guard,
                                        fallback_target=fb)
             if prefix is None and quiet_carrier:
+                if mouse.cheese > 0 and mouse.hp <= 50:
+                    actions[mouse.id] = {"id": mouse.id, "heal": 1}
+                    reserved_endpoints.add(mouse.position)
+                    continue
                 prefix = []  # loaded and unthreatened: stand quiet, walk less
                 self._carrier_waits[mouse.id] = self._carrier_waits.get(mouse.id, 0) + 1
             if prefix is None:
@@ -1612,8 +1736,9 @@ class Strategy:
                 prefix = self._avoid_ball(mouse, prefix or [], planner, turn, reserved_endpoints)
             if self.farm and not prefix and self._still_turns(mouse.id) >= 6 \
                     and (mouse.hp > 75 or self._still_turns(mouse.id) >= 10):
-                # Break permanent ball-corridor jails (e.g. trapped behind an
-                # oscillating ball for dozens of turns).
+                # Break permanent ball-corridor jails. Never step into a
+                # cell on a ball's swept path this turn: that is exactly
+                # how the recorded mice died.
                 live_balls = {
                     p for p in (parse_position(b) for b in arena.balls)
                     if p is not None
@@ -1623,6 +1748,7 @@ class Strategy:
                     c = (mouse.position[0] + dx, mouse.position[1] + dy)
                     if (c in self.memory.walls or c in self.memory.spawn_cells
                             or c in reserved_endpoints or c in live_balls
+                            or c in planner._danger
                             or not self.memory.in_bounds(c)):
                         continue
                     if fragile_guard and c not in self.memory.walked and not self._in_safe_spawn(c):
