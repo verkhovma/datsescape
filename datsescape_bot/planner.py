@@ -46,12 +46,14 @@ class PathResult:
 class Planner:
     UNKNOWN_PENALTY = 0.25
     INACTIVE_TRAP_PENALTY = 3.0
-    BALL_DANGER_PENALTY = 6.0
+    BALL_DANGER_PENALTY = 32.0
     BALL_CORRIDOR_PENALTY = 3.0
 
     def __init__(self, memory: MapMemory, first_turn_steps: int = 5, *,
                  deadline: Optional[float] = None) -> None:
         self.mem = memory
+        self.inside = {memory.last_positions[mid] for mid in memory.in_spawn
+                       if mid in memory.last_positions}
         self.deadline = deadline
         self.first_turn_steps = first_turn_steps
         self._danger: set[Vec] = memory.danger_cells_next_turn()
@@ -63,9 +65,9 @@ class Planner:
 
     def is_blocked(self, cell: Vec, *, start: Vec, goal: Vec, turn: int,
                    avoid_traps: bool = True) -> bool:
-        if cell in self.mem.walls:
+        if not self.mem.in_bounds(cell) or cell in self.mem.walls:
             return True
-        if cell != start and cell in self.mem.spawn_cells:
+        if cell != start and cell in self.mem.spawn_cells and start not in self.inside:
             return True
         if avoid_traps and cell != start:
             if self.mem.trap_is_active(cell, turn):
@@ -145,6 +147,8 @@ class Planner:
                 return None
             for dx, dy in DIRS:
                 nb = (cur[0] + dx, cur[1] + dy)
+                if nb in self.mem.spawn_cells and cur not in self.mem.spawn_cells and cur not in self.inside:
+                    continue
                 if not (minx <= nb[0] <= maxx and miny <= nb[1] <= maxy):
                     continue
                 if nb in avoid_endpoints and nb != goal:

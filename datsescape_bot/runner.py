@@ -25,7 +25,7 @@ from typing import Optional
 from .client import ApiError, GameClient
 from .state import Arena
 from .strategy import Strategy
-from .viz_state import build_viz_state, write_viz_state
+from .viz_state import build_viz_state, restore_map, write_viz_state
 
 log = logging.getLogger("datsescape_bot")
 
@@ -101,7 +101,7 @@ class Runner:
                  max_turns: Optional[int] = None,
                  wait_for_round: bool = True,
                  viz_path: Optional[str] = None,
-                 viz_every: int = 5) -> None:
+                 viz_every: int = 1) -> None:
         self.client = client
         self.strategy = strategy
         self.dry_run = dry_run
@@ -173,36 +173,49 @@ class Runner:
             return arena
         return self.client.get_arena()
 
-    def _post(self, arena: Arena, payload: dict) -> None:
+    def _post(self, arena: Arena, payload: dict) -> str:
         """Post a move, with one same-turn retry after a fresh arena fetch."""
+        if not payload.get("mice") and not payload.get("recall"):
+            return "waiting"
         if self.dry_run:
             log.info("dry-run turn %s payload=%s", arena.turn_no, payload)
-            return
+            return "dry-run"
         try:
-            self.client.post_move(payload)
-            return
+            response = self.client.post_move(payload)
+            if isinstance(response, dict) and response.get("errors"):
+                log.warning("move not accepted: %s", response["errors"])
+                return "rejected"
+            return "accepted"
         except ApiError as exc:
             log.warning("POST /api/move rejected (HTTP %s): %s", exc.status, exc.payload)
         except Exception as exc:  # transport trouble: next turn will resync
             log.warning("POST /api/move failed: %r", exc)
-            return
+            return "unknown"
 
         # One recovery attempt, only if the fresh snapshot is the same turn.
         try:
             fresh = self.client.get_arena()
         except Exception as exc:
             log.warning("arena refetch after rejection failed: %r", exc)
-            return
+            return "rejected"
         if fresh.turn_no != arena.turn_no or fresh.round_id != arena.round_id:
             self._pending = fresh  # already next turn; use it in the main loop
-            return
+            return "rejected"
         try:
             left = self._timer.turns_left(fresh, time.monotonic())
             fresh_payload, _ = self.strategy.plan_turn(fresh, turns_left=left)
-            self.client.post_move(fresh_payload)
+            payload.clear()
+            payload.update(fresh_payload)
+            if not payload.get("mice") and not payload.get("recall"):
+                return "waiting"
+            response = self.client.post_move(fresh_payload)
+            if isinstance(response, dict) and response.get("errors"):
+                return "rejected"
             log.info("recovered turn %s after refetch", fresh.turn_no)
+            return "accepted"
         except Exception as exc:
             log.warning("retry after refetch failed: %r", exc)
+            return "unknown"
 
     def run(self) -> int:
         turns_done = 0
@@ -233,6 +246,14 @@ class Runner:
                     time.sleep(min(max(wait or 0.2, 0.15), 2.0))
                     continue
                 new_round = last_turn_key is None or last_turn_key[0] != arena.round_id
+                if last_turn_key is None and self.viz_path:
+                    try:
+                        saved = restore_map(self.viz_path, arena)
+                        if saved:
+                            self.strategy.memory = saved
+                            log.info("resumed %s mapped cells", len(saved.walls) + len(saved.passable))
+                    except Exception as exc:
+                        log.warning("skipping unreadable map snapshot: %r", exc)
                 if new_round and last_turn_key is not None:
                     self._timer = RoundTimer()
                 last_turn_key = key
@@ -259,9 +280,11 @@ class Runner:
                              mem.circle_radius, mem.circle_coverage,
                              f"{mem.circle_rms:.2f}" if mem.circle_rms is not None else "?")
 
-                log.info("planned %d actions in %.1f ms", len(payload["mice"]),
-                         (time.monotonic() - fetched_at) * 1000)
-                self._post(arena, payload)
+                plan_ms = round((time.monotonic() - fetched_at) * 1000, 1)
+                log.info("planned %d actions in %.1f ms", len(payload["mice"]), plan_ms)
+                status = self._post(arena, payload)
+                if status != "accepted":
+                    mem.last_paths.clear()
                 turns_done += 1
                 # On a round transition refresh after sending the first move,
                 # keeping the extra request off the decision path.
@@ -270,8 +293,10 @@ class Runner:
 
                 if self.viz_path and turns_done % self.viz_every == 0:
                     try:
-                        write_viz_state(self.viz_path,
-                                        build_viz_state(arena, mem, payload))
+                        state = build_viz_state(arena, mem, payload)
+                        state.update(turns_left=left, plan_ms=plan_ms, status=status,
+                                     interval=self.viz_every)
+                        write_viz_state(self.viz_path, state, record=True)
                     except Exception as exc:  # visualisation must never kill the bot
                         log.warning("viz snapshot failed: %r", exc)
 

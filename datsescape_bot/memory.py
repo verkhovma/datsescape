@@ -18,7 +18,7 @@ import math
 from dataclasses import dataclass, field
 from typing import Optional
 
-from .state import Arena, Vec, parse_position
+from .state import Arena, Vec, parse_facing, parse_position
 
 
 @dataclass
@@ -40,13 +40,15 @@ class BallInfo:
     position: Vec
     history: list[Vec] = field(default_factory=list)  # recent start-of-turn positions
     last_turn: int = 0
+    facing: Optional[Vec] = None
 
     @property
     def direction(self) -> Optional[Vec]:
+        if self.facing is not None:
+            return self.facing
         if len(self.history) < 1:
             return None
-        # Compare current position with the oldest stored recent position.
-        prev = self.history[0]
+        prev = self.history[-1]
         dx = self.position[0] - prev[0]
         dy = self.position[1] - prev[1]
         if dx == 0 and dy == 0:
@@ -65,6 +67,10 @@ class MapMemory:
         self.walls: set[Vec] = set()
         self.passable: set[Vec] = set()
         self.spawn_cells: set[Vec] = set()
+        self.spawn_origin: Optional[Vec] = None
+        self.in_spawn: set[str] = set()
+        self.size: Optional[Vec] = None
+        self.exits: set[Vec] = set()
         self.resources: dict[Vec, ResourceInfo] = {}
         self.traps: dict[Vec, TrapInfo] = {}
         self.balls: list[BallInfo] = []
@@ -75,7 +81,9 @@ class MapMemory:
         self._bounds: Optional[tuple[int, int, int, int]] = None  # minx,miny,maxx,maxy
         self.turn_no = 0
         self.last_paths: dict[str, list[Vec]] = {}
+        self.last_positions: dict[str, Vec] = {}
         self.ball_cells: set[Vec] = set()
+        self.ball_speed = 6  # observed on test, calibrated on straight runs
         # Circle-fit centre estimate (None until enough boundary is seen).
         self.circle_center: Optional[tuple[float, float]] = None
         self.circle_radius: Optional[float] = None
@@ -245,6 +253,9 @@ class MapMemory:
         if self.center_hint is not None:
             self.center_estimate = self.center_hint
             return self.center_estimate
+        if self.size:
+            self.center_estimate = (self.size[0] // 2, self.size[1] // 2)
+            return self.center_estimate
         if self._bounds is None:
             pts = self.walls | self.passable
             if not pts:
@@ -264,13 +275,16 @@ class MapMemory:
     def resolve_center_goal(self) -> Optional[Vec]:
         """Probe cells near the fitted centre until the exit is found."""
         est = self.update_center_estimate()
+        if self.exits:
+            return min(self.exits, key=lambda p: (abs(p[0]-est[0]) + abs(p[1]-est[1]), p)
+                       if est else p)
         if self.center_hint is not None:
             return self.center_hint
         if est is None:
             return None
         # The initial bounding box is usually centred on spawn. Use it as
         # a fallback only once both spans reach the minimum fitted diameter.
-        if self.circle_center is None and self._bounds is not None:
+        if not self.size and self.circle_center is None and self._bounds is not None:
             x0, y0, x1, y1 = self._bounds
             if min(x1 - x0, y1 - y0) < 100:
                 return None
@@ -279,10 +293,13 @@ class MapMemory:
                 dy = radius - abs(dx)
                 for y in (est[1] - dy, est[1] + dy):
                     cell = (est[0] + dx, y)
-                    if (cell not in self.walls and cell not in self.spawn_cells
+                    if (self.in_bounds(cell) and cell not in self.walls and cell not in self.spawn_cells
                             and cell not in self._ruled_out_exits and cell not in self.traps):
                         return cell
         return None
+
+    def in_bounds(self, cell: Vec) -> bool:
+        return not self.size or (0 <= cell[0] < self.size[0] and 0 <= cell[1] < self.size[1])
 
     # -- traps ---------------------------------------------------------------
 
@@ -301,21 +318,21 @@ class MapMemory:
 
     # -- balls ---------------------------------------------------------------
 
-    def danger_cells_next_turn(self, steps: int = 4) -> set[Vec]:
+    def danger_cells_next_turn(self, steps: Optional[int] = None) -> set[Vec]:
         """Cells a rolling ball is expected to cross during the coming turn."""
         danger: set[Vec] = set()
         for ball in self.balls:
             d = ball.direction
+            danger.add(ball.position)
             if d is None:
-                danger.add(ball.position)
                 continue
             pos = ball.position
-            for _ in range(steps):
+            for _ in range(self.ball_speed if steps is None else steps):
                 pos = (pos[0] + d[0], pos[1] + d[1])
-                if pos in self.walls:
+                if pos in self.walls or not self.in_bounds(pos):
                     d = (-d[0], -d[1])
                     pos = (pos[0] + 2 * d[0], pos[1] + 2 * d[1])
-                    if pos in self.walls:
+                    if pos in self.walls or not self.in_bounds(pos):
                         break
                 danger.add(pos)
         return danger
@@ -325,10 +342,15 @@ class MapMemory:
     def update(self, arena: Arena) -> None:
         if arena.round_id != self.round_id:
             self.reset(arena.round_id)
+        previous_turn = self.turn_no
         self.turn_no = arena.turn_no
+        if arena.size:
+            self.size = arena.size
+        self.exits.update(p for p in arena.evacuation_cells if self.in_bounds(p))
 
         visible = set(arena.cells) | set(arena.walls)
         self.passable |= set(arena.cells)
+        self.passable.update(self.exits)
         self.walls |= set(arena.walls)
         self.passable -= self.walls
         self._grow_bounds(list(arena.cells) + list(arena.walls))
@@ -340,11 +362,17 @@ class MapMemory:
         own_positions = [m.position for m in arena.mice]
         # A mouse still on the map at the next tick did not evacuate here.
         self._ruled_out_exits.update(own_positions)
-        if self._prev_own_count == 0 and own_positions:
+        if self._prev_own_count == 0 and len(own_positions) >= 2 and all(
+                max(axis) - min(axis) <= 5 for axis in zip(*own_positions)
+        ) and not any(m.immunity_turns for m in arena.mice):
             self.spawn_cells.update(own_positions)
-        # Also seed spawns on the very first turn of a round.
-        if arena.turn_no <= 1:
-            self.spawn_cells.update(own_positions)
+            self.spawn_origin = tuple(round(sum(axis) / len(axis)) for axis in zip(*own_positions))
+            self.in_spawn = {m.id for m in arena.mice}
+        if self.spawn_origin:
+            x, y = self.spawn_origin
+            self.in_spawn.intersection_update(
+                m.id for m in arena.mice if not m.immunity_turns
+                and max(abs(m.position[0]-x), abs(m.position[1]-y)) <= 5)
         self._prev_own_count = len(arena.mice)
         for p in own_positions:
             self.passable.add(p)
@@ -354,7 +382,6 @@ class MapMemory:
         # first unexecuted cell is a wall or a respawn-room entrance that
         # cannot be entered from the maze.  Without this the planner keeps
         # trying the same doorway every turn (seen live on the test server).
-        own_by_id = {m.id: m for m in arena.mice}
         for mv in arena.moves:
             mid = str(mv.get("mouseId") or mv.get("id") or "")
             reason = str(mv.get("reason", "")).lower()
@@ -362,17 +389,29 @@ class MapMemory:
                 continue
             path = self.last_paths.get(mid) or []
             steps = mv.get("steps")
+            if previous_turn and previous_turn != arena.turn_no - 1:
+                continue
+            if reason in ("teleport", "trap") and isinstance(steps, int):
+                # A teleport's position is its landing cell, not its entrance.
+                entrance = (path[steps - 1] if 0 < steps <= len(path) else
+                            self.last_positions.get(mid) if steps == 0 else None)
+                if entrance and (reason == "teleport" or mv.get("alive") is True):
+                    kind = "teleport" if reason == "teleport" else "hatch"
+                    self.traps[entrance] = TrapInfo(kind, arena.turn_no + 5, arena.turn_no - 1)
+                continue
             blocked: Optional[Vec] = None
             if isinstance(steps, int) and 0 <= steps < len(path):
                 blocked = path[steps]
             if blocked is None:
                 continue
-            if "respawn" in reason or "cannot enter" in reason:
+            if reason == "spawn" or "respawn" in reason or "cannot enter" in reason:
                 self.spawn_cells.add(blocked)
+                self.in_spawn.discard(mid)
                 self.passable.discard(blocked)
-            elif "wall" in reason:
+            elif "wall" in reason or reason == "border":
                 self.walls.add(blocked)
                 self.passable.discard(blocked)
+        self.last_positions = {m.id: m.position for m in arena.mice}
 
         # Resources: add current, drop remembered ones now seen to be gone.
         current: dict[Vec, ResourceInfo] = {}
@@ -385,7 +424,10 @@ class MapMemory:
             if contents is not None:
                 total = sum(contents.values())
                 if total <= 0:
-                    continue  # known-empty bag: not worth a detour
+                    # Closed bags hide every count until a mouse stands there.
+                    if pos not in own_positions:
+                        current[pos] = ResourceInfo("bag", 1, arena.turn_no)
+                    continue
                 # amount encodes estimated point value for a known bag
                 value = (contents.get("coins", 0) * 15
                          + contents.get("cheese", 0) * 20
@@ -431,9 +473,14 @@ class MapMemory:
         new_balls: list[BallInfo] = []
         for entry in arena.balls:
             pos = entry["position"]
+            raw = entry.get("raw")
+            facing = parse_facing(raw["facing"]) if isinstance(raw, dict) and raw.get("facing") else None
             best_i, best_d = None, None
             for i, old in enumerate(self.balls):
                 if i in used:
+                    continue
+                if facing and ((facing[0] and old.position[1] != pos[1]) or
+                               (facing[1] and old.position[0] != pos[0])):
                     continue
                 d = abs(old.position[0] - pos[0]) + abs(old.position[1] - pos[1])
                 if best_d is None or d < best_d:
@@ -446,6 +493,10 @@ class MapMemory:
                 # currently visible (live deaths showed re-entry into a
                 # just-used corridor after healing).
                 ox, oy = old.position
+                if (facing and old.facing == facing and old.last_turn + 1 == arena.turn_no
+                        and 3 <= best_d <= 10 and
+                        (pos[0] - ox, pos[1] - oy) == (best_d*facing[0], best_d*facing[1])):
+                    self.ball_speed = best_d
                 if ox == pos[0] and oy != pos[1]:
                     step_y = 1 if pos[1] > oy else -1
                     for y in range(oy, pos[1] + step_y, step_y):
@@ -458,11 +509,12 @@ class MapMemory:
                 old.history.append(old.position)
                 old.history = old.history[-3:]
                 old.position = pos
+                old.facing = facing
                 old.last_turn = arena.turn_no
                 new_balls.append(old)
             else:
                 self.ball_cells.add(pos)
-                new_balls.append(BallInfo(position=pos, history=[], last_turn=arena.turn_no))
+                new_balls.append(BallInfo(position=pos, facing=facing, last_turn=arena.turn_no))
         # Keep only balls seen this turn (plus matched ones already handled).
         self.balls = new_balls
 

@@ -4,3 +4,5 @@ __pycache__/
 arena_dump*.json
 viz_state.json
 viz_state.json.tmp
+viz_history.sqlite*
+viz_*.log

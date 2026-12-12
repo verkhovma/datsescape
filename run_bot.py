@@ -70,8 +70,8 @@ def main(argv: list[str] | None = None) -> int:
                              "(retry arena every second instead)")
     parser.add_argument("--viz", action="store_true",
                         help="write viz_state.json for viz.html every --viz-every turns")
-    parser.add_argument("--viz-every", type=int, default=5,
-                        help="viz snapshot period in turns (default: 5)")
+    parser.add_argument("--viz-every", type=int, default=1,
+                        help="viz snapshot period in turns (default: 1)")
     parser.add_argument("--timeout", type=float, default=3.0)
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args(argv)
@@ -100,7 +100,7 @@ def main(argv: list[str] | None = None) -> int:
     runner = Runner(client, Strategy(), dry_run=args.dry_run,
                     max_turns=args.max_turns,
                     wait_for_round=not args.no_wait,
-                    viz_path="viz_state.json" if args.viz else None,
+                    viz_path=os.path.join(os.path.dirname(__file__), "viz_state.json") if args.viz else None,
                     viz_every=args.viz_every)
     turns = runner.run()
     log.info("finished after %d turns", turns)

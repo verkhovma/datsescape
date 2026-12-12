@@ -9,10 +9,35 @@ from __future__ import annotations
 
 import json
 import os
-from typing import Optional
+import gzip
+import sqlite3
+import time
+from pathlib import Path
 
-from .memory import MapMemory
+from .memory import MapMemory, TrapInfo
 from .state import Arena
+
+HISTORY = "viz_history.sqlite"
+
+
+def restore_map(path: str, arena: Arena) -> MapMemory | None:
+    """Resume static geometry only. Never replay old actions or transient loot."""
+    file = Path(path)
+    if not file.is_file() or not arena.round_id:
+        return None
+    data = json.loads(file.read_bytes())
+    if (data.get("round_id") != arena.round_id or data.get("turn_no", 0) >= arena.turn_no
+            or tuple(data.get("size") or ()) != (arena.size or ())):
+        return None
+    memory = MapMemory()
+    memory.reset(arena.round_id)
+    memory.size = arena.size
+    for key in ("walls", "passable", "spawn_cells", "ball_cells", "exits"):
+        getattr(memory, key).update(tuple(p) for p in data.get(key, []))
+    memory._grow_bounds(list(memory.passable | memory.walls))
+    for trap in data.get("traps", []):
+        memory.traps[tuple(trap["pos"])] = TrapInfo(trap["kind"], trap["reactivate_turn"])
+    return memory
 
 
 def _cells(cells) -> list[list[int]]:
@@ -49,11 +74,20 @@ def build_viz_state(arena: Arena, memory: MapMemory, payload: dict) -> dict:
         actions.append(converted)
 
     return {
+        "captured": time.time(),
         "round_id": arena.round_id,
         "turn_no": arena.turn_no,
         "next_turn_in": arena.next_turn_in,
         "score": arena.score,
         "bounds": list(memory._bounds) if memory._bounds else None,
+        "size": list(memory.size) if memory.size else None,
+        "exits": _cells(sorted(memory.exits)),
+        "danger": _cells(memory.danger_cells_next_turn()),
+        "ball_speed": memory.ball_speed,
+        "recall": bool(payload.get("recall")),
+        "moves": [{key: mv[key] for key in ("mouseId", "reason", "action", "steps",
+                                            "requested", "alive", "position") if key in mv}
+                  for mv in arena.moves],
         "center": {
             "estimate": list(memory.center_estimate) if memory.center_estimate else None,
             "hint": list(memory.center_hint) if memory.center_hint else None,
@@ -87,7 +121,8 @@ def build_viz_state(arena: Arena, memory: MapMemory, payload: dict) -> dict:
             for b in memory.balls
         ],
         "mice": [
-            {"pos": list(m.position), "facing": list(m.facing),
+            {"id": m.id, "in_spawn": m.id in memory.in_spawn,
+             "pos": list(m.position), "facing": list(m.facing),
              "hp": m.hp, "max_hp": m.max_hp, "speed": m.speed,
              "coins": m.coins, "cheese": m.cheese,
              "equipment": sorted(m.equipment),
@@ -110,8 +145,24 @@ def build_viz_state(arena: Arena, memory: MapMemory, payload: dict) -> dict:
     }
 
 
-def write_viz_state(path: str, state: dict) -> None:
+def write_viz_state(path: str, state: dict, *, record: bool = False) -> None:
+    data = json.dumps(state, separators=(",", ":")).encode()
     tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(state, fh, separators=(",", ":"))
+    with open(tmp, "wb") as fh:
+        fh.write(data)
     os.replace(tmp, path)
+    if record:
+        blob = gzip.compress(data, compresslevel=1)
+        db = sqlite3.connect(Path(path).with_name(HISTORY), timeout=0.25)
+        try:
+            # The dashboard or a longer report may still be reading old frames.
+            db.execute("PRAGMA journal_mode=WAL")
+            with db:
+                db.execute("""CREATE TABLE IF NOT EXISTS frames (
+                    round TEXT, turn INTEGER, captured REAL, data BLOB,
+                    PRIMARY KEY (round, turn))""")
+                db.execute("CREATE INDEX IF NOT EXISTS timeline ON frames(captured, round, turn)")
+                db.execute("INSERT OR REPLACE INTO frames VALUES (?, ?, ?, ?)",
+                           (state["round_id"], state["turn_no"], state["captured"], blob))
+        finally:
+            db.close()

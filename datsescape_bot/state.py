@@ -393,6 +393,8 @@ class Arena:
     center_hint: Optional[Vec]
     raw: dict
     bag_contents: dict[Vec, dict[str, int]] = field(default_factory=dict)
+    size: Optional[Vec] = None
+    evacuation_cells: list[Vec] = field(default_factory=list)
 
     @classmethod
     def parse(cls, data: dict) -> "Arena":
@@ -469,7 +471,13 @@ class Arena:
         turn_raw = _first(data, ("turnNo", "turn", "turnNumber"), 0)
         next_raw = _first(data, ("nextTurnIn", "next_turn_in", "secondsToNextTurn"), None)
 
+        size = parse_position(data.get("size"))
+        if size and min(size) <= 0:
+            size = None
+        exits = [p for x in _as_list(data.get("evacuationCells"))
+                 if (p := parse_position(x)) is not None]
         return cls(
+            size=size, evacuation_cells=exits,
             round_id=str(_first(data, ("roundId", "round_id", "round"), "")),
             turn_no=int(turn_raw) if _is_number(turn_raw) else 0,
             next_turn_in=float(next_raw) if _is_number(next_raw) else None,
