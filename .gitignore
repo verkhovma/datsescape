@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.env
+arena_dump*.json
+viz_state.json
+viz_state.json.tmp

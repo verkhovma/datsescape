@@ -1,0 +1,191 @@
+"""Grid pathfinding over the remembered map.
+
+Design choices driven by the rules:
+
+* Only *known* walls block the planner.  Unknown cells are assumed passable
+  (the server truncates a route before a real wall, and trying the route is
+  how the bot learns).  Unknown cells carry a small cost penalty so known
+  corridors are preferred when both work.
+* Spawn cells of the start zones cannot be entered from outside, so they are
+  blocked for everyone except a mouse that starts the turn inside one.
+* Known active stationary traps are blocked; inactive ones are expensive
+  and must not be the final cell on the turn before reactivation.
+* Rolling-ball danger cells are expensive on the first turn segment only;
+  later turns are replanned with fresh ball positions anyway.
+* A* with a hard expansion budget keeps one turn's planning inside the
+  1.5 s server tick.
+"""
+
+from __future__ import annotations
+
+import heapq
+from dataclasses import dataclass
+from typing import Optional
+
+from .memory import MapMemory
+from .state import Vec
+
+DIRS: tuple[Vec, ...] = ((1, 0), (-1, 0), (0, 1), (0, -1))
+
+
+@dataclass
+class PathResult:
+    cells: list[Vec]          # excluding start, including goal
+    steps: int
+
+    @property
+    def endpoint(self) -> Optional[Vec]:
+        return self.cells[-1] if self.cells else None
+
+
+class Planner:
+    UNKNOWN_PENALTY = 0.25
+    INACTIVE_TRAP_PENALTY = 3.0
+    BALL_DANGER_PENALTY = 6.0
+    BALL_CORRIDOR_PENALTY = 3.0
+
+    def __init__(self, memory: MapMemory, first_turn_steps: int = 5) -> None:
+        self.mem = memory
+        self.first_turn_steps = first_turn_steps
+        self._danger: set[Vec] = memory.danger_cells_next_turn()
+
+    # -- cell classification ---------------------------------------------------
+
+    def is_blocked(self, cell: Vec, *, start: Vec, goal: Vec, turn: int,
+                   avoid_traps: bool = True) -> bool:
+        if cell in self.mem.walls:
+            return True
+        if cell != start and cell in self.mem.spawn_cells:
+            return True
+        if avoid_traps and cell != goal and cell != start:
+            if self.mem.trap_is_active(cell, turn):
+                return True
+            if self.mem.trap_reactivates_next_turn(cell, turn):
+                return True
+        return False
+
+    def _step_cost(self, cell: Vec, depth: int, turn: int) -> float:
+        cost = 1.0
+        if cell not in self.mem.passable:
+            cost += self.UNKNOWN_PENALTY
+        if cell in self.mem.traps:
+            cost += self.INACTIVE_TRAP_PENALTY
+        if depth <= self.first_turn_steps and cell in self._danger:
+            cost += self.BALL_DANGER_PENALTY
+        if cell in self.mem.ball_cells:
+            cost += self.BALL_CORRIDOR_PENALTY
+        return cost
+
+    # -- A* --------------------------------------------------------------------
+
+    def find_path(self, start: Vec, goal: Vec, turn: int, *,
+                  max_expansions: int = 20000,
+                  avoid_endpoints: Optional[set[Vec]] = None,
+                  avoid_traps: bool = True) -> Optional[PathResult]:
+        if start == goal:
+            return PathResult([], 0)
+        if self.is_blocked(goal, start=start, goal=goal, turn=turn, avoid_traps=avoid_traps):
+            return None
+        avoid_endpoints = avoid_endpoints or set()
+
+        def h(c: Vec) -> int:
+            return abs(c[0] - goal[0]) + abs(c[1] - goal[1])
+
+        # Bound the search so an unreachable goal cannot burn the whole
+        # turn budget wandering an effectively infinite unknown plane.
+        # MapMemory maintains overall bounds incrementally; fall back to a
+        # local box around start/goal when nothing has been seen yet.
+        b = self.mem._bounds  # minx, miny, maxx, maxy of everything seen
+        if b is not None:
+            minx = min(b[0], start[0], goal[0]) - 40
+            maxx = max(b[2], start[0], goal[0]) + 40
+            miny = min(b[1], start[1], goal[1]) - 40
+            maxy = max(b[3], start[1], goal[1]) + 40
+        else:
+            minx, maxx = min(start[0], goal[0]) - 60, max(start[0], goal[0]) + 60
+            miny, maxy = min(start[1], goal[1]) - 60, max(start[1], goal[1]) + 60
+
+        open_heap: list[tuple[float, float, Vec]] = []
+        heapq.heappush(open_heap, (h(start), 0.0, start))
+        came_from: dict[Vec, Optional[Vec]] = {start: None}
+        g_score: dict[Vec, float] = {start: 0.0}
+        depth_of: dict[Vec, int] = {start: 0}
+        expansions = 0
+
+        while open_heap:
+            _, g, cur = heapq.heappop(open_heap)
+            if g > g_score.get(cur, float("inf")) + 1e-9:
+                continue
+            if cur == goal:
+                path: list[Vec] = []
+                node: Optional[Vec] = cur
+                while node is not None and node != start:
+                    path.append(node)
+                    node = came_from.get(node)
+                path.reverse()
+                return PathResult(path, len(path))
+            expansions += 1
+            if expansions > max_expansions:
+                return None
+            for dx, dy in DIRS:
+                nb = (cur[0] + dx, cur[1] + dy)
+                if not (minx <= nb[0] <= maxx and miny <= nb[1] <= maxy):
+                    continue
+                if nb in avoid_endpoints and nb != goal:
+                    continue
+                if self.is_blocked(nb, start=start, goal=goal, turn=turn,
+                                   avoid_traps=avoid_traps):
+                    continue
+                ng = g + self._step_cost(nb, depth_of[cur] + 1, turn)
+                if ng < g_score.get(nb, float("inf")) - 1e-9:
+                    g_score[nb] = ng
+                    depth_of[nb] = depth_of[cur] + 1
+                    came_from[nb] = cur
+                    heapq.heappush(open_heap, (ng + h(nb), ng, nb))
+        return None
+
+    def route_steps(self, start: Vec, goal: Vec, turn: int) -> Optional[int]:
+        p = self.find_path(start, goal, turn)
+        return p.steps if p else None
+
+    # -- one-turn movement -------------------------------------------------------
+
+    def plan_move(self, start: Vec, goal: Vec, turn: int, *, step_limit: int,
+                  reserved_endpoints: set[Vec],
+                  avoid_traps: bool = True) -> Optional[list[Vec]]:
+        """Full route to ``goal``, truncated to this turn's step limit.
+
+        The returned prefix is what will actually be sent as ``path``.  If
+        the natural endpoint is reserved by a higher-priority mouse, the
+        prefix is shortened (the server would shorten a conflicting route
+        anyway, but doing it ourselves keeps behaviour predictable).
+        """
+        full = self.find_path(start, goal, turn, avoid_traps=avoid_traps)
+        if full is None:
+            return None
+        if full.steps == 0:
+            return []
+        take = min(step_limit, full.steps)
+        # Prefer the longest prefix whose endpoint is free.
+        for n in range(take, 0, -1):
+            endpoint = full.cells[n - 1]
+            if endpoint not in reserved_endpoints:
+                return full.cells[:n]
+        return None
+
+
+def validate_path(start: Vec, path: list[Vec], step_limit: int) -> bool:
+    """Local legality check mirroring the server's whole-command rejection.
+
+    Adjacent orthogonal steps only, no jumps, length within the limit.
+    (Walls/traps are handled by the server truncating the route; diagonal or
+    over-long paths would invalidate this mouse's whole command.)
+    """
+    if len(path) > step_limit:
+        return False
+    prev = start
+    for cell in path:
+        if abs(cell[0] - prev[0]) + abs(cell[1] - prev[1]) != 1:
+            return False
+        prev = cell
+    return True

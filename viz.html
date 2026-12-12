@@ -1,0 +1,401 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DatsEscape — карта бота</title>
+<style>
+  html, body { margin:0; height:100%; overflow:hidden; background:#0b1220; color:#e2e8f0;
+               font-family: system-ui, "Segoe UI", Arial, sans-serif; }
+  #view { display:block; width:100vw; height:100vh; cursor:grab; touch-action:none; }
+  #view:active { cursor:grabbing; }
+  .panel { position:fixed; background:rgba(2,6,23,.78); border:1px solid #334155;
+           border-radius:10px; padding:10px 12px; backdrop-filter: blur(4px); }
+  #hud { top:12px; left:12px; max-width:min(92vw, 560px); }
+  #hud h1 { font-size:16px; margin:0 0 4px 0; font-weight:600; }
+  #meta { font-size:12px; color:#94a3b8; margin-bottom:8px; }
+  .layers { display:flex; flex-wrap:wrap; gap:6px 12px; font-size:13px; }
+  .layers label { display:flex; align-items:center; gap:4px; cursor:pointer; }
+  button { background:#1e293b; color:#e2e8f0; border:1px solid #475569; border-radius:6px;
+           padding:3px 9px; font-size:12px; cursor:pointer; }
+  button:hover { background:#334155; }
+  #legend { left:12px; bottom:12px; font-size:12px; line-height:1.7; color:#cbd5e1; }
+  .sw { display:inline-block; width:11px; height:11px; border-radius:3px; margin-right:6px; vertical-align:-1px; }
+  #msg { top:50%; left:50%; transform:translate(-50%,-50%); max-width:520px; text-align:center;
+         font-size:14px; line-height:1.5; }
+  #msg code { color:#7dd3fc; }
+  .hidden { display:none !important; }
+</style>
+</head>
+<body>
+<canvas id="view"></canvas>
+
+<div id="hud" class="panel">
+  <h1>DatsEscape — память бота</h1>
+  <div id="meta">загрузка viz_state.json…</div>
+  <div class="layers">
+    <label><input type="checkbox" id="layer-walls" checked> стены</label>
+    <label><input type="checkbox" id="layer-passable" checked> карта</label>
+    <label><input type="checkbox" id="layer-paths" checked> маршруты</label>
+    <label><input type="checkbox" id="layer-loot" checked> добыча</label>
+    <label><input type="checkbox" id="layer-traps" checked> ловушки и шары</label>
+    <label><input type="checkbox" id="layer-enemies" checked> враги</label>
+    <label><input type="checkbox" id="layer-center" checked> центр / окружность</label>
+    <label><input type="checkbox" id="follow"> следить за мышами</label>
+    <button id="fit" type="button">Вся карта</button>
+  </div>
+</div>
+
+<div id="legend" class="panel">
+  <span class="sw" style="background:#38bdf8"></span>наши мыши&nbsp;&nbsp;
+  <span class="sw" style="background:#f87171"></span>враги&nbsp;&nbsp;
+  <span class="sw" style="background:#facc15"></span>монеты&nbsp;&nbsp;
+  <span class="sw" style="background:#fde68a"></span>сыр&nbsp;&nbsp;
+  <span class="sw" style="background:#a78bfa"></span>спавн / телепорт&nbsp;&nbsp;
+  <span class="sw" style="background:#fb923c"></span>коридор шара&nbsp;&nbsp;
+  <span class="sw" style="background:#f59e0b"></span>окружность карты
+</div>
+
+<div id="msg" class="panel">
+  <b>Пока нет данных.</b><br>
+  Запусти бота с флагом <code>--viz</code> — он будет писать
+  <code>viz_state.json</code> каждые 5 ходов,<br>
+  или сделай снимок из дампа арены: <code>python viz.py --snapshot arena_dump_live.json</code>
+</div>
+
+<script>
+"use strict";
+const canvas = document.getElementById("view");
+const ctx = canvas.getContext("2d");
+const metaEl = document.getElementById("meta");
+const msgEl = document.getElementById("msg");
+const PALETTE = ["#38bdf8","#34d399","#f472b6","#facc15","#a78bfa","#fb923c","#2dd4bf","#f87171","#93c5fd","#bef264"];
+const layer = id => document.getElementById(id).checked;
+
+let state = null;
+let fitted = false;
+const view = { cx: 0, cy: 0, scale: 1 };
+
+function resize() {
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.floor(window.innerWidth * dpr);
+  canvas.height = Math.floor(window.innerHeight * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  draw();
+}
+window.addEventListener("resize", resize);
+
+function toScreen(x, y) {
+  return [(x - view.cx) * view.scale + canvas.clientWidth / 2,
+          (y - view.cy) * view.scale + canvas.clientHeight / 2];
+}
+function toWorld(sx, sy) {
+  return [view.cx + (sx - canvas.clientWidth / 2) / view.scale,
+          view.cy + (sy - canvas.clientHeight / 2) / view.scale];
+}
+function inView(sx, sy) {
+  return sx >= -40 && sy >= -40 &&
+         sx <= canvas.clientWidth + 40 && sy <= canvas.clientHeight + 40;
+}
+
+function computeBounds() {
+  if (state && state.bounds) return state.bounds;
+  let minx = 1e18, miny = 1e18, maxx = -1e18, maxy = -1e18;
+  const eat = arr => { if (arr) for (const p of arr) {
+    if (p[0] < minx) minx = p[0]; if (p[0] > maxx) maxx = p[0];
+    if (p[1] < miny) miny = p[1]; if (p[1] > maxy) maxy = p[1]; } };
+  if (state) {
+    eat(state.walls); eat(state.passable);
+    (state.mice || []).forEach(m => eat([m.pos]));
+    (state.enemies || []).forEach(e => eat([e.pos]));
+  }
+  if (minx === 1e18) return [0, 0, 100, 100];
+  return [minx, miny, maxx, maxy];
+}
+
+function fitView() {
+  const [minx, miny, maxx, maxy] = computeBounds();
+  const bw = Math.max(1, maxx - minx), bh = Math.max(1, maxy - miny);
+  view.cx = (minx + maxx) / 2; view.cy = (miny + maxy) / 2;
+  view.scale = Math.min((canvas.clientWidth - 30) / bw, (canvas.clientHeight - 30) / bh);
+  if (!(view.scale > 0)) view.scale = 1;
+  fitted = true;
+}
+
+function centerOnMice() {
+  if (!state || !state.mice || !state.mice.length) return;
+  let x = 0, y = 0;
+  for (const m of state.mice) { x += m.pos[0]; y += m.pos[1]; }
+  view.cx = x / state.mice.length; view.cy = y / state.mice.length;
+}
+
+function drawCells(cells, color, fillFraction) {
+  if (!cells || !cells.length) return;
+  ctx.fillStyle = color;
+  const s = Math.max(1, view.scale * fillFraction);
+  for (const p of cells) {
+    const [sx, sy] = toScreen(p[0], p[1]);
+    if (inView(sx, sy)) ctx.fillRect(sx - s / 2, sy - s / 2, s, s);
+  }
+}
+
+function drawMarker(x, y, color, r, label) {
+  const [sx, sy] = toScreen(x, y);
+  if (!inView(sx, sy)) return;
+  ctx.fillStyle = color;
+  ctx.beginPath(); ctx.arc(sx, sy, r, 0, Math.PI * 2); ctx.fill();
+  if (label && view.scale >= 2.2) {
+    ctx.fillStyle = "#e2e8f0"; ctx.font = "11px system-ui";
+    ctx.fillText(label, sx + r + 3, sy + 4);
+  }
+}
+
+function drawFacing(sx, sy, facing, len, color) {
+  const a = Math.atan2(facing[1], facing[0]);
+  ctx.strokeStyle = color; ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(sx, sy);
+  ctx.lineTo(sx + Math.cos(a) * len, sy + Math.sin(a) * len);
+  ctx.stroke();
+}
+
+function hpBar(sx, sy, w, frac) {
+  ctx.fillStyle = "rgba(2,6,23,.75)"; ctx.fillRect(sx - w / 2, sy, w, 4);
+  ctx.fillStyle = frac > 0.5 ? "#4ade80" : (frac > 0.25 ? "#facc15" : "#f87171");
+  ctx.fillRect(sx - w / 2, sy, w * Math.max(0, Math.min(1, frac)), 4);
+}
+
+function draw() {
+  ctx.fillStyle = "#0b1220";
+  ctx.fillRect(0, 0, canvas.clientWidth, canvas.clientHeight);
+  if (!state) return;
+
+  if (layer("layer-passable")) {
+    drawCells(state.passable, "rgba(100,116,139,0.35)", 0.9);
+    drawCells(state.visible_cells, "rgba(56,189,248,0.45)", 0.7);
+  }
+  if (layer("layer-traps")) drawCells(state.ball_cells, "rgba(251,146,60,0.4)", 0.8);
+  if (layer("layer-walls")) drawCells(state.walls, "#64748b", 0.95);
+
+  if (layer("layer-center")) {
+    const c = state.center || {};
+    if (c.circle_center && c.circle_radius) {
+      const [sx, sy] = toScreen(c.circle_center[0], c.circle_center[1]);
+      ctx.strokeStyle = "#f59e0b"; ctx.lineWidth = 1.5;
+      ctx.setLineDash([8, 6]);
+      ctx.beginPath(); ctx.arc(sx, sy, c.circle_radius * view.scale, 0, Math.PI * 2); ctx.stroke();
+      ctx.setLineDash([]);
+    }
+    const targets = [];
+    if (c.estimate) targets.push(["E", c.estimate, "#22d3ee"]);
+    if (c.hint) targets.push(["H", c.hint, "#e879f9"]);
+    for (const [label, pt, color] of targets) {
+      const [sx, sy] = toScreen(pt[0], pt[1]);
+      ctx.strokeStyle = color; ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(sx - 9, sy); ctx.lineTo(sx + 9, sy);
+      ctx.moveTo(sx, sy - 9); ctx.lineTo(sx, sy + 9);
+      ctx.stroke();
+      ctx.fillStyle = color; ctx.font = "11px system-ui";
+      ctx.fillText(label, sx + 12, sy + 4);
+    }
+  }
+
+  for (const p of state.spawn_cells || []) {
+    const [sx, sy] = toScreen(p[0], p[1]);
+    if (!inView(sx, sy)) continue;
+    ctx.strokeStyle = "#a78bfa"; ctx.lineWidth = 1.5;
+    const r = Math.max(3, view.scale * 0.55);
+    ctx.strokeRect(sx - r / 2, sy - r / 2, r, r);
+  }
+
+  if (layer("layer-loot")) {
+    const colors = { coins: "#facc15", cheese: "#fde68a", boots: "#2dd4bf",
+                     belt: "#fb923c", armor: "#94a3b8", cap: "#f472b6", bag: "#b45309" };
+    const codes = { coins: "$", cheese: "Ch", boots: "Bt", belt: "Bl",
+                    armor: "Ar", cap: "Cp", bag: "Bag" };
+    for (const r of state.resources || []) {
+      drawMarker(r.pos[0], r.pos[1], colors[r.kind] || "#e2e8f0",
+                 Math.max(2.5, view.scale * 0.42),
+                 codes[r.kind] + (r.amount > 1 ? "×" + r.amount : ""));
+    }
+  }
+
+  if (layer("layer-traps")) {
+    for (const t of state.traps || []) {
+      const [sx, sy] = toScreen(t.pos[0], t.pos[1]);
+      if (!inView(sx, sy)) continue;
+      const r = Math.max(4, view.scale * 0.8);
+      ctx.strokeStyle = t.active_now ? "#f87171" : "#64748b";
+      ctx.lineWidth = t.active_now ? 2.5 : 1.5;
+      if (t.kind === "teleport") {
+        ctx.beginPath(); ctx.arc(sx, sy, r, 0, Math.PI * 2); ctx.stroke();
+      } else {
+        ctx.beginPath();
+        ctx.moveTo(sx - r, sy - r); ctx.lineTo(sx + r, sy + r);
+        ctx.moveTo(sx + r, sy - r); ctx.lineTo(sx - r, sy + r);
+        ctx.stroke();
+      }
+    }
+    for (const b of state.balls || []) {
+      const [sx, sy] = toScreen(b.pos[0], b.pos[1]);
+      if (!inView(sx, sy)) continue;
+      if (b.direction) {
+        let x = b.pos[0], y = b.pos[1];
+        ctx.strokeStyle = "rgba(251,146,60,.8)"; ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.moveTo(sx, sy);
+        for (let i = 0; i < 4; i++) {
+          x += b.direction[0]; y += b.direction[1];
+          const [px, py] = toScreen(x, y); ctx.lineTo(px, py);
+        }
+        ctx.stroke();
+      }
+      ctx.fillStyle = "#111827"; ctx.strokeStyle = "#fb923c"; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(sx, sy, Math.max(4, view.scale * 0.7), 0, Math.PI * 2);
+      ctx.fill(); ctx.stroke();
+    }
+  }
+
+  if (layer("layer-paths")) {
+    for (const a of state.actions || []) {
+      if (!a.path || !a.path.length || a.mouse_index < 0) continue;
+      const mouse = state.mice[a.mouse_index];
+      if (!mouse) continue;
+      const color = PALETTE[a.mouse_index % PALETTE.length];
+      ctx.strokeStyle = color; ctx.lineWidth = Math.max(1.5, view.scale * 0.18);
+      ctx.beginPath();
+      let [sx, sy] = toScreen(mouse.pos[0], mouse.pos[1]);
+      ctx.moveTo(sx, sy);
+      for (const p of a.path) { const q = toScreen(p[0], p[1]); ctx.lineTo(q[0], q[1]); }
+      ctx.stroke();
+      const end = a.path[a.path.length - 1];
+      const [ex, ey] = toScreen(end[0], end[1]);
+      ctx.fillStyle = color;
+      ctx.beginPath(); ctx.arc(ex, ey, Math.max(2.5, view.scale * 0.35), 0, Math.PI * 2); ctx.fill();
+      if (a.kind === "dash" && a.target_index >= 0 && state.enemies[a.target_index]) {
+        const tp = state.enemies[a.target_index].pos;
+        const [tx, ty] = toScreen(tp[0], tp[1]);
+        ctx.strokeStyle = "#f87171"; ctx.setLineDash([5, 4]); ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.moveTo(ex, ey); ctx.lineTo(tx, ty); ctx.stroke();
+        ctx.setLineDash([]);
+      }
+    }
+  }
+
+  if (layer("layer-enemies")) {
+    for (const e of state.enemies || []) {
+      const [sx, sy] = toScreen(e.pos[0], e.pos[1]);
+      if (!inView(sx, sy)) continue;
+      const r = Math.max(5, view.scale * 0.9);
+      const ang = Math.atan2(e.facing[1], e.facing[0]);
+      ctx.fillStyle = "#ef4444";
+      ctx.beginPath();
+      for (let k = 0; k < 3; k++) {
+        const a = ang + k * (Math.PI * 2 / 3);
+        const px = sx + Math.cos(a) * r, py = sy + Math.sin(a) * r;
+        if (k === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+      }
+      ctx.closePath(); ctx.fill();
+      hpBar(sx, sy - r - 9, Math.max(18, r * 2.4), e.hp / (e.max_hp || 100));
+      if (view.scale >= 1.6 && (e.coins > 0 || e.cheese > 0)) {
+        ctx.fillStyle = "#fecaca"; ctx.font = "11px system-ui";
+        ctx.fillText(`${e.coins}¢ ${e.cheese}сыр`, sx + r + 4, sy + 4);
+      }
+    }
+  }
+
+  (state.mice || []).forEach((m, i) => {
+    const [sx, sy] = toScreen(m.pos[0], m.pos[1]);
+    if (!inView(sx, sy)) return;
+    const r = Math.max(5, view.scale * 0.9);
+    const color = PALETTE[i % PALETTE.length];
+    drawFacing(sx, sy, m.facing, r + Math.max(4, view.scale * 1.2), color);
+    ctx.fillStyle = "#e0f2fe"; ctx.strokeStyle = color; ctx.lineWidth = 2.5;
+    ctx.beginPath(); ctx.arc(sx, sy, r, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    hpBar(sx, sy - r - 9, Math.max(18, r * 2.4), m.hp / (m.max_hp || 100));
+    if (view.scale >= 1.6) {
+      ctx.fillStyle = "#e2e8f0"; ctx.font = "11px system-ui";
+      const extra = [
+        m.coins ? `${m.coins}¢` : null,
+        m.cheese ? `${m.cheese}сыр` : null,
+        m.dash_cooldown > 0 ? `cd${m.dash_cooldown}` : null,
+        m.immunity_turns > 0 ? `imm${m.immunity_turns}` : null,
+      ].filter(Boolean).join(" ");
+      ctx.fillText(`#${i} ${extra}`, sx + r + 4, sy + 4);
+    }
+  });
+}
+
+function updateMeta() {
+  if (!state) return;
+  const c = state.center || {};
+  const fitTxt = c.circle_center
+    ? `центр=(${Math.round(c.circle_center[0])}, ${Math.round(c.circle_center[1])}) R=${Math.round(c.circle_radius)} cov=${(c.circle_coverage || 0).toFixed(2)}`
+    : `центр≈${c.estimate ? `(${c.estimate[0]}, ${c.estimate[1]})` : "—"}`;
+  metaEl.textContent =
+    `ход ${state.turn_no} · раунд ${state.round_id || "?"} · ` +
+    `мышей ${state.mice.length} · врагов ${state.enemies.length} · ` +
+    `клеток ${state.passable.length} · ${fitTxt}`;
+}
+
+async function load() {
+  try {
+    const resp = await fetch("viz_state.json?ts=" + Date.now(), { cache: "no-store" });
+    if (!resp.ok) throw new Error("HTTP " + resp.status);
+    const data = await resp.json();
+    const first = !state;
+    state = data;
+    msgEl.classList.add("hidden");
+    updateMeta();
+    if (first || !fitted) fitView();
+    if (document.getElementById("follow").checked) centerOnMice();
+    draw();
+  } catch (e) {
+    msgEl.classList.remove("hidden");
+    metaEl.textContent = "нет viz_state.json — запусти бота с --viz или python viz.py --snapshot arena_dump_live.json";
+  }
+}
+
+// Interaction: pan (pointer), zoom (wheel), fit button, layer toggles.
+let drag = null;
+canvas.addEventListener("pointerdown", e => {
+  drag = { x: e.clientX, y: e.clientY };
+  canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener("pointermove", e => {
+  if (!drag) return;
+  view.cx -= (e.clientX - drag.x) / view.scale;
+  view.cy -= (e.clientY - drag.y) / view.scale;
+  drag = { x: e.clientX, y: e.clientY };
+  draw();
+});
+const endDrag = () => { drag = null; };
+canvas.addEventListener("pointerup", endDrag);
+canvas.addEventListener("pointercancel", endDrag);
+
+canvas.addEventListener("wheel", e => {
+  e.preventDefault();
+  const rect = canvas.getBoundingClientRect();
+  const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+  const [wx, wy] = toWorld(mx, my);
+  const factor = Math.exp(-e.deltaY * 0.0012);
+  view.scale = Math.min(80, Math.max(0.05, view.scale * factor));
+  const [sx, sy] = toScreen(wx, wy);
+  view.cx += (mx - sx) / view.scale;
+  view.cy += (my - sy) / view.scale;
+  draw();
+}, { passive: false });
+
+document.getElementById("fit").addEventListener("click", () => { fitView(); draw(); });
+document.querySelectorAll(".layers input[type=checkbox]").forEach(el =>
+  el.addEventListener("change", () => {
+    if (el.id === "follow" && el.checked) centerOnMice();
+    draw();
+  }));
+
+resize();
+load();
+setInterval(load, 2000);
+</script>
+</body>
+</html>
