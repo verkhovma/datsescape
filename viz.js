@@ -6,8 +6,8 @@ const labels={move:"Движение",dash:"Рывок",turn:"Поворот",he
   wall:"Стена",border:"Граница",collision:"Столкновение",spawn:"Чужой старт",trap:"Ловушка",teleport:"Телепорт",
   invalid:"Ошибка команды",dead:"Гибель",recalled:"Отозвана",noCheese:"Нет сыра",hatch:"Люк",
   coins:"Монета",cheese:"Сыр",boots:"Сапоги",cap:"Кепка",armor:"Броня",belt:"Пояс",bag:"Мешок",
-  waiting:"Ожидание",accepted:"Ход принят",rejected:"Ход отклонён",unknown:"Нет подтверждения","dry-run":"Пробный расчёт"};
-const layers={walls:"Стены",floor:"Проходы",vision:"Поле зрения",paths:"Маршруты",trail:"Следы отряда",
+  watch:"Наблюдение",waiting:"Ожидание",accepted:"Ход принят",rejected:"Ход отклонён",unknown:"Нет подтверждения","dry-run":"Пробный расчёт"};
+const layers={walls:"Стены",floor:"Проходы",vision:"Поле зрения",walked:"Уже проходили",paths:"Маршруты",trail:"Следы отряда",
   loot:"Добыча",danger:"Ловушки и шары",enemy:"Противники",base:"Стартовые зоны",exit:"Эвакуация",grid:"Сетка"};
 const show={};
 for(const [id,name] of Object.entries(layers)){
@@ -110,9 +110,12 @@ function draw(){
   const tile=z>8&&show.grid?1-1/z:1;
   if(show.floor)cells(s.passable,"#22344a",tile);
   if(show.vision)cells(s.visible_cells,"#285369",tile);
+  if(show.walked)cells(s.walked,"#206052",tile);
   if(show.walls){cells(s.walls,"#566a89",tile,true);if(show.vision)cells(s.visible_walls,"#7b93ae",tile,true)}
   if(show.base)cells(s.spawn_cells,"#775fac",tile);
   if(show.danger){
+    cells(s.suspect,"#b64157",tile);
+    for(const pos of s.predicted_balls||[])circle(pos,clamp(z*.42,5,15),null,"#ffb36f",2);
     cells(s.ball_cells,"#c2653a80",tile);cells(s.danger,"#f149568f",tile);
     for(const t of s.traps){
       const a=clamp(z*.36,3,13);
@@ -179,7 +182,13 @@ function draw(){
 }
 const esc=v=>String(v??"—").replace(/[&<>"']/g,c=>"&#"+c.charCodeAt(0)+";");
 const title=(m,i)=>"Мышь "+numberOf(m,i);
-const action=i=>state.recall?"Отзыв":labels[state.actions.find(a=>a.mouse_index===i)?.kind]||"Ожидание";
+function action(i){
+  if(state.status==="watch"){
+    const result=state.moves.find(m=>m.mouseId===state.mice[i].id);
+    return result?(labels[result.action]||"Действие")+(result.requested?" "+result.steps+"/"+result.requested:""):"Нет данных";
+  }
+  return state.recall?"Отзыв":labels[state.actions.find(a=>a.mouse_index===i)?.kind]||"Ожидание";
+}
 function selectMouse(i){
   selected=mouseId(state.mice[i],i);mode=null;follow=true;
   cam.z=clamp(cam.z,17,32);reframe();sidebar();draw();
@@ -187,7 +196,9 @@ function selectMouse(i){
 function sidebar(){
   const s=state;
   $("turn").textContent=s.turn_no;$("left").textContent=s.turns_left??"—";
-  $("ms").textContent=s.plan_ms==null?"—":s.plan_ms+" мс";
+  $("planLabel").textContent=s.status==="watch"?"Шаги за ход":"План";
+  $("ms").textContent=s.status==="watch"?(s.moves.length?s.moves.reduce((n,m)=>n+(m.steps||0),0):"—"):
+    s.plan_ms==null?"—":s.plan_ms+" мс";
   $("gold").textContent=s.mice.reduce((a,m)=>a+m.coins,0);
   $("tiles").textContent=nfmt(s.passable.length+s.walls.length);
   $("count").textContent=s.mice.length;$("foes").textContent=s.enemies.length;
@@ -202,7 +213,7 @@ function sidebar(){
   const i=active(),m=s.mice[i],move=s.actions.find(a=>a.mouse_index===i);
   const exitTxt=s.exits?.length?s.exits.length+" клет.":s.center.hint?"Известен":"Ищем";
   $("detail").innerHTML=m?'<h3>'+title(m,i)+'</h3>'+
-    field("Цель хода",move?.path?.at(-1)?.join(", ")||action(i))+
+    field(s.status==="watch"?"Прошлый ход":"Цель хода",move?.path?.at(-1)?.join(", ")||action(i))+
     field("Скорость",m.speed+" клет./ход")+field("Рывок",m.dash_cooldown?"через "+m.dash_cooldown:"Готов")+
     field("Иммунитет",m.immunity_turns)+field("Предметы",m.equipment.map(x=>labels[x]).join(", ")||"Нет"):
     '<h3>Разведка</h3>'+field("Эвакуация",exitTxt)+field("Центр",zone()?.join(", "))+
@@ -246,14 +257,18 @@ function display(s){
   const put=(p,t)=>seen.set(key(p),t);
   for(const p of s.passable)put(p,"Проход");
   for(const p of s.visible_cells)put(p,"В поле зрения");
+  for(const p of s.walked||[])put(p,"Отряд здесь проходил");
+  for(const p of s.suspect||[])put(p,"Здесь погибла мышь · тип ловушки неизвестен");
   for(const p of s.walls)put(p,"Стена");
   for(const p of s.spawn_cells)put(p,"Стартовая зона");
   for(const r of s.resources)put(r.pos,(labels[r.kind]||r.kind)+" · ход "+r.last_seen_turn);
   for(const t of s.traps)put(t.pos,(labels[t.kind]||"Ловушка")+(t.active_now?" · активна":" · до "+t.reactivate_turn));
   for(const p of s.danger||[])put(p,"Прогноз пути шара");
+  for(const p of s.predicted_balls||[])put(p,"Предполагаемая позиция шара");
   for(const p of s.exits||[])put(p,"Эвакуация");
   for(const m of s.enemies)put(m.pos,"Враг · "+m.hp+" HP · монет "+m.coins);
-  s.mice.forEach((m,i)=>put(m.pos,title(m,i)+" · "+m.hp+" HP · "+action(i)));
+  s.mice.forEach((m,i)=>put(m.pos,title(m,i)+" · "+m.hp+" HP · "+action(i)+
+    (m.immunity_turns?" · иммунитет "+m.immunity_turns:"")));
   $("empty").hidden=true;$("tooltip").hidden=true;reframe();sidebar();draw();timeline();
 }
 function timeline(){
@@ -265,7 +280,7 @@ function timeline(){
   $("prev").disabled=idx<=0;$("next").disabled=idx>=frames.length-1;
   const live=realtime&&state?.captured&&Date.now()/1000-state.captured<Math.max(6,3*(state.interval||1));
   $("live").classList.toggle("online",!!live);
-  $("live").querySelector("span").textContent=live?"В эфире":realtime?"Снимок":timer?"Повтор":"Пауза";
+  $("live").querySelector("span").textContent=live?(state.status==="watch"?"Наблюдение":"В эфире"):realtime?"Снимок":timer?"Повтор":"Пауза";
   $("play").innerHTML=timer?"Ⅱ":'<svg><path d="M7 4v16l13-8Z" fill="currentColor"/></svg>';
 }
 async function get(url){

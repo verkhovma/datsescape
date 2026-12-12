@@ -13,7 +13,7 @@ import os
 import sys
 
 from datsescape_bot.client import GameClient
-from datsescape_bot.runner import Runner
+from datsescape_bot.runner import Runner, watch_round
 from datsescape_bot.strategy import Strategy
 
 BASE_URLS = {
@@ -63,8 +63,13 @@ def main(argv: list[str] | None = None) -> int:
                         help="team token (default: $DATS_TOKEN)")
     parser.add_argument("--max-turns", type=int, default=None,
                         help="stop after N turns (default: run forever)")
-    parser.add_argument("--dry-run", action="store_true",
-                        help="plan and log moves, but do not POST them")
+    parser.add_argument("--strategy", choices=("balanced", "hunt"), default="balanced",
+                        help="balanced exploration or coordinated outer-ring patrol")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true",
+                      help="plan and log moves, but do not POST them")
+    mode.add_argument("--watch", action="store_true",
+                      help="observe the current round in viz.py with GET only; never plan or submit")
     parser.add_argument("--no-wait", action="store_true",
                         help="do not politely wait for the next round start "
                              "(retry arena every second instead)")
@@ -93,14 +98,26 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     base_url = args.base_url or BASE_URLS[args.env]
+    viz_path = os.path.join(os.path.dirname(__file__), "viz_state.json")
+    if args.watch:
+        log.info("Наблюдение за %s, только GET. Карта http://127.0.0.1:8765/", base_url)
+        try:
+            count = watch_round(GameClient(base_url, token, timeout=args.timeout,
+                                           min_interval=1.15), viz_path, args.max_turns)
+        except Exception as exc:
+            log.error("Наблюдение прервано: %s", exc)
+            return 1
+        log.info("Наблюдение завершено, записано кадров %s", count)
+        return 0
     log.info("connecting to %s (dry_run=%s, max_turns=%s)",
              base_url, args.dry_run, args.max_turns)
 
     client = GameClient(base_url, token, timeout=args.timeout)
-    runner = Runner(client, Strategy(), dry_run=args.dry_run,
+    log.info("strategy: %s", args.strategy)
+    runner = Runner(client, Strategy(hunt=args.strategy == "hunt"), dry_run=args.dry_run,
                     max_turns=args.max_turns,
                     wait_for_round=not args.no_wait,
-                    viz_path=os.path.join(os.path.dirname(__file__), "viz_state.json") if args.viz else None,
+                    viz_path=viz_path if args.viz else None,
                     viz_every=args.viz_every)
     turns = runner.run()
     log.info("finished after %d turns", turns)

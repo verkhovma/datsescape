@@ -23,6 +23,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from .client import ApiError, GameClient
+from .memory import MapMemory
 from .state import Arena
 from .strategy import Strategy
 from .viz_state import build_viz_state, restore_map, write_viz_state
@@ -93,6 +94,48 @@ class RoundTimer:
             return None
         # The current action counts even when this tick ends the round.
         return 1 + max(0, round((self.end - tick) / period))
+
+
+def watch_round(client: GameClient, path: str, max_turns: Optional[int] = None) -> int:
+    """Observe one active round using GET only. Do not infer another bot's plans."""
+    timer = RoundTimer()
+    memory = MapMemory()
+    count = 0
+    try:
+        schedule = client.get_rounds()
+        timer.sync(schedule, time.monotonic())
+        if timer.end is None:
+            log.warning("Нет активного раунда с известным временем окончания")
+            return count
+        while max_turns is None or count < max_turns:
+            if time.monotonic() + 1.5 >= timer.end:
+                break
+            arena = client.get_arena()
+            now = time.monotonic()
+            if count and arena.round_id != memory.round_id:
+                break
+            if not count:
+                memory = restore_map(path, arena) or memory
+            if not count or arena.turn_no != memory.turn_no:
+                memory.update(arena)
+                state = build_viz_state(arena, memory, {})
+                state.update(status="watch", turns_left=timer.turns_left(arena, now), interval=1)
+                write_viz_state(path, state, record=True)
+                count += 1
+                log.info("Наблюдение, ход %s, мышей %d, результатов %d, пройдено клеток %d",
+                         arena.turn_no, len(arena.mice), len(arena.moves),
+                         sum(mv.get("steps", 0) for mv in arena.moves))
+            if max_turns is not None and count >= max_turns:
+                break
+            # Read in the middle of the next tick, away from the player's
+            # normal GET/POST burst. The token's limit spans both machines.
+            delay = (arena.next_turn_in or 0.8) + 0.7
+            time.sleep(max(0, delay - (time.monotonic() - now)))
+    except KeyboardInterrupt:
+        log.info("Наблюдение остановлено")
+    finally:
+        client.close()
+    return count
 
 
 class Runner:

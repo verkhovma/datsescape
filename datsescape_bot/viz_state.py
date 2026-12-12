@@ -32,7 +32,7 @@ def restore_map(path: str, arena: Arena) -> MapMemory | None:
     memory = MapMemory()
     memory.reset(arena.round_id)
     memory.size = arena.size
-    for key in ("walls", "passable", "spawn_cells", "ball_cells", "exits"):
+    for key in ("walls", "passable", "spawn_cells", "ball_cells", "exits", "walked", "suspect"):
         getattr(memory, key).update(tuple(p) for p in data.get(key, []))
     memory._grow_bounds(list(memory.passable | memory.walls))
     for trap in data.get("traps", []):
@@ -84,6 +84,9 @@ def build_viz_state(arena: Arena, memory: MapMemory, payload: dict) -> dict:
         "exits": _cells(sorted(memory.exits)),
         "danger": _cells(memory.danger_cells_next_turn()),
         "ball_speed": memory.ball_speed,
+        "walked": _cells(memory.walked),
+        "suspect": _cells(memory.suspect),
+        "predicted_balls": _cells(b.position for b in memory.predicted_balls),
         "recall": bool(payload.get("recall")),
         "moves": [{key: mv[key] for key in ("mouseId", "reason", "action", "steps",
                                             "requested", "alive", "position") if key in mv}

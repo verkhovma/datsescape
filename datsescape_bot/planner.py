@@ -57,6 +57,13 @@ class Planner:
         self.deadline = deadline
         self.first_turn_steps = first_turn_steps
         self._danger: set[Vec] = memory.danger_cells_next_turn()
+        self.escape_lanes: dict[Vec, Vec] = {}
+        for ball in memory.balls + memory.predicted_balls:
+            if ball.direction:
+                path, _ = memory._roll(ball, memory.ball_speed)
+                for pos in path:
+                    self.escape_lanes[pos] = ball.direction
+        self.cautious_starts: set[Vec] = set()
 
     def out_of_time(self) -> bool:
         return self.deadline is not None and time.monotonic() >= self.deadline
@@ -76,7 +83,17 @@ class Planner:
                 return True
         return False
 
-    def _step_cost(self, cell: Vec, depth: int, turn: int) -> float:
+    def risk_cost(self, cell: Vec, cautious: bool) -> float:
+        cost = 0.0
+        if cell in self.mem.suspect:
+            cost += 9.0
+        if cell in self.mem.ball_cells:
+            cost += self.BALL_CORRIDOR_PENALTY
+        if cautious and cell not in self.mem.walked:
+            cost += 1.25
+        return cost
+
+    def _step_cost(self, cell: Vec, depth: int, cautious: bool) -> float:
         cost = 1.0
         if cell not in self.mem.passable:
             cost += self.UNKNOWN_PENALTY
@@ -84,8 +101,7 @@ class Planner:
             cost += self.INACTIVE_TRAP_PENALTY
         if depth <= self.first_turn_steps and cell in self._danger:
             cost += self.BALL_DANGER_PENALTY
-        if cell in self.mem.ball_cells:
-            cost += self.BALL_CORRIDOR_PENALTY
+        cost += self.risk_cost(cell, cautious and depth <= self.first_turn_steps)
         return cost
 
     # -- A* --------------------------------------------------------------------
@@ -99,6 +115,7 @@ class Planner:
         if self.is_blocked(goal, start=start, goal=goal, turn=turn, avoid_traps=avoid_traps):
             return None
         avoid_endpoints = avoid_endpoints or set()
+        cautious = start in self.cautious_starts
 
         # Long routes cross hundreds of unseen cells. Price the heuristic
         # like an unseen step there, and break ties towards the goal. This
@@ -156,7 +173,7 @@ class Planner:
                 if self.is_blocked(nb, start=start, goal=goal, turn=turn,
                                    avoid_traps=avoid_traps):
                     continue
-                ng = g + self._step_cost(nb, depth_of[cur] + 1, turn)
+                ng = g + self._step_cost(nb, depth_of[cur] + 1, cautious)
                 if ng < g_score.get(nb, float("inf")) - 1e-9:
                     g_score[nb] = ng
                     depth_of[nb] = depth_of[cur] + 1
