@@ -84,6 +84,8 @@ class Planner:
         self.fragile_starts: set[Vec] = set()
         # Per-mouse recent visit heat set by Strategy before planning a mouse.
         self.active_heat: dict[Vec, float] = {}
+        # Кэш проверки тупиков и заблокированных территорий на текущий тик
+        self._dead_end_cache: dict[Vec, bool] = {}
 
     def out_of_time(self) -> bool:
         return self.deadline is not None and time.monotonic() >= self.deadline
@@ -105,18 +107,132 @@ class Planner:
                 return True
         return False
 
-    def is_dead_end_unknown(self, cell: Vec) -> bool:
+    def _is_traversable_unknown_or_wall(self, cell: Vec) -> bool:
+        """True, если клетка не является известной проходимой зоной
+        (стена, граница, спавн или неизвестная клетка).
+        """
+        return cell not in self.mem.passable
+
+    def is_wall_hugging_stub(self, cell: Vec) -> bool:
+        """True, если неизвестная клетка — это 1-клеточный выступ/продолжение вдоль
+        уже известной стены, не открывающий новый коридор (с одной стороны стена/спавн,
+        а с противоположной или с двух сторон — уже известная проходимая зона passable).
+        Именно такие клетки вызывают серии 'move truncated at ...: wall (2/3 steps)'.
+        """
         if cell in self.mem.passable or cell in self.mem.walls:
             return False
-        open_dirs = 0
-        # Deep fog has no known neighbours. That alone says nothing
-        # about whether this is a pocket and must not inflate every A* step.
+        x, y = cell
+        n_cell = (x, y - 1)
+        s_cell = (x, y + 1)
+        w_cell = (x - 1, y)
+        e_cell = (x + 1, y)
+
+        def _is_solid(c: Vec) -> bool:
+            return (not self.mem.in_bounds(c)
+                    or c in self.mem.walls
+                    or c in self.mem.spawn_cells)
+
+        # Если с одной стороны глухая стена, а с противоположной уже открытый проход,
+        # и по бокам нет широкого неизвестного пространства — это облизывание стены.
+        for wall_side, opp_side, side_a, side_b in (
+            (n_cell, s_cell, w_cell, e_cell),
+            (s_cell, n_cell, w_cell, e_cell),
+            (w_cell, e_cell, n_cell, s_cell),
+            (e_cell, w_cell, n_cell, s_cell),
+        ):
+            if _is_solid(wall_side) and opp_side in self.mem.passable:
+                if _is_solid(side_a) or _is_solid(side_b):
+                    return True
+                if side_a in self.mem.passable and side_b in self.mem.passable:
+                    return True
+        return False
+
+    def is_dead_end_unknown(self, cell: Vec, max_cluster: int = 42) -> bool:
+        """Возвращает True, если неизвестная клетка принадлежит очевидно
+        заблокированной территории, замкнутому карману, пристенному тупику
+        или слепому коридору (размером <= max_cluster), имеющему не более
+        одного выхода в известную проходимую зону.
+        """
+        if cell in self.mem.passable or cell in self.mem.walls:
+            return False
+        cached = self._dead_end_cache.get(cell)
+        if cached is not None:
+            return cached
+
+        if self.is_wall_hugging_stub(cell):
+            self._dead_end_cache[cell] = True
+            return True
+
+        # 1. Быстрая проверка: 0 или 1 неподтвержденно непроходимый сосед
+        open_nbs: list[Vec] = []
         for dx, dy in DIRS:
             nb = (cell[0] + dx, cell[1] + dy)
-            if self.mem.in_bounds(nb) and nb not in self.mem.walls and nb not in self.mem.spawn_cells:
-                open_dirs += 1
-                if open_dirs >= 2:
-                    return False
+            if (self.mem.in_bounds(nb)
+                    and nb not in self.mem.walls
+                    and nb not in self.mem.spawn_cells):
+                open_nbs.append(nb)
+        if len(open_nbs) <= 1:
+            self._dead_end_cache[cell] = True
+            return True
+
+        # 2. Проверка узкого тупикового аппендикса шириной в 1 клетку (глубиной до 6 клеток)
+        if len(open_nbs) == 2:
+            for start_unk in open_nbs:
+                if start_unk in self.mem.passable:
+                    continue
+                prev = cell
+                cur = start_unk
+                corridor_cells = [cell, start_unk]
+                for _ in range(6):
+                    next_nbs = [
+                        (cur[0] + dx, cur[1] + dy) for dx, dy in DIRS
+                        if (cur[0] + dx, cur[1] + dy) != prev
+                        and self.mem.in_bounds((cur[0] + dx, cur[1] + dy))
+                        and (cur[0] + dx, cur[1] + dy) not in self.mem.walls
+                        and (cur[0] + dx, cur[1] + dy) not in self.mem.spawn_cells
+                    ]
+                    if len(next_nbs) == 0:
+                        for c in corridor_cells:
+                            self._dead_end_cache[c] = True
+                        return True
+                    if len(next_nbs) >= 2 or next_nbs[0] in self.mem.passable:
+                        break
+                    prev, cur = cur, next_nbs[0]
+                    corridor_cells.append(cur)
+
+        # 3. Flood-fill (BFS) по связной компоненте неизвестных клеток
+        visited_unk: set[Vec] = {cell}
+        exits_to_known: set[Vec] = set()
+        queue = [cell]
+        idx = 0
+
+        while idx < len(queue):
+            cur = queue[idx]
+            idx += 1
+            for dx, dy in DIRS:
+                nb = (cur[0] + dx, cur[1] + dy)
+                if (not self.mem.in_bounds(nb)
+                        or nb in self.mem.walls
+                        or nb in self.mem.spawn_cells):
+                    continue
+                if nb in self.mem.passable:
+                    exits_to_known.add(nb)
+                    if len(exits_to_known) >= 2:
+                        exits_list = list(exits_to_known)
+                        if len(exits_list) > 2 or distance(exits_list[0], exits_list[1]) > 1:
+                            for v in visited_unk:
+                                self._dead_end_cache[v] = False
+                            return False
+                elif nb not in visited_unk:
+                    visited_unk.add(nb)
+                    if len(visited_unk) > max_cluster:
+                        for v in visited_unk:
+                            self._dead_end_cache[v] = False
+                        return False
+                    queue.append(nb)
+
+        for v in visited_unk:
+            self._dead_end_cache[v] = True
         return True
 
     def dash_path_safe(self, cells: list[Vec]) -> bool:
@@ -126,13 +242,13 @@ class Planner:
     def risk_cost(self, cell: Vec, cautious: bool, fragile: bool = False) -> float:
         cost = 0.0
         if cell in self.mem.suspect:
-            cost += 9.0
+            cost += 14.0
         if cell in self.mem.ball_cells:
             cost += self.BALL_CORRIDOR_PENALTY * (2.0 if (cautious or fragile) else 1.0)
         if fragile and cell not in self.mem.walked:
-            cost += 4.5
+            cost += 1.5
         elif cautious and cell not in self.mem.walked:
-            cost += 2.5
+            cost += 1.0
         return cost
 
     def _step_cost(self, cell: Vec, depth: int, cautious: bool, fragile: bool = False,
@@ -141,10 +257,8 @@ class Planner:
         cost = 1.0
         if cell not in self.mem.passable:
             cost += self.UNKNOWN_PENALTY
-            # Dead-end unknowns cost almost as much as a wall: A* should
-            # prefer a longer known corridor over poking a pocket.
             if self.is_dead_end_unknown(cell):
-                cost += 2.5
+                cost += 24.0
         if cell in self.mem.traps:
             cost += self.INACTIVE_TRAP_PENALTY
             info = self.mem.traps[cell]
@@ -152,8 +266,6 @@ class Planner:
                 turns_left = info.reactivate_turn - self.mem.turn_no
                 if 0 < turns_left <= 4:
                     cost += (5 - turns_left) * 4.0
-        if depth <= self.first_turn_steps and cell in self._danger:
-            cost += self.BALL_DANGER_PENALTY
         if penalized and cell in penalized:
             cost += 12.0
         if self.active_heat:

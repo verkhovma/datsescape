@@ -426,17 +426,26 @@ class Strategy:
                 break
         return count
 
+    def _has_available_heal(self, mouse: Mouse) -> bool:
+        if mouse.cheese > 0:
+            return True
+        for pos, info in self.memory.resources.items():
+            if info.kind == "cheese" and distance(pos, mouse.position) <= 16:
+                return True
+        return False
+
     def _is_fragile_guard(self, mouse: Mouse, arena: Arena,
                           lead_id: Optional[str] = None) -> bool:
-        """True when a mouse must stay on already-walked cells.
-
-        Any mouse at or below 50 HP without a cap dies to a hatch (50)
-        or a ball (75). This is not farm-only: the non-farm path also
-        loses 50-HP mice to hatches at the same rate.
+        """True only when a wounded mouse actually has something to preserve
+        (coins or nearby cheese to heal with). Otherwise it must keep exploring.
         """
         if mouse.hp > 50 or "cap" in mouse.equipment:
             return False
-        return True
+        if mouse.coins > 0:
+            return True
+        if self._has_available_heal(mouse):
+            return True
+        return False
 
     def _select_vanguards(self, arena: Arena, center: Optional[Vec]) -> tuple[Optional[Mouse], set[str]]:
         """Pick 1-2 point scouts in farm mode so the squad shares one walked trail."""
@@ -531,6 +540,10 @@ class Strategy:
                     and distance(pos, mouse.position) > 4:
                 continue
             if pos in self.memory.walls or pos in reserved_targets:
+                continue
+            if pos not in self.memory.passable and planner.is_dead_end_unknown(pos):
+                continue
+            if mouse.coins >= 4 and info.kind in ("coins", "bag") and distance(pos, mouse.position) > 3:
                 continue
             if turns_left <= 4 and center is not None and info.kind not in ("coins", "bag"):
                 continue  # equipment and cheese disappear on evacuation
@@ -657,7 +670,7 @@ class Strategy:
         Search known corridors first and probe only the final unknown cell.
         """
         start = mouse.position
-        if fragile_guard or (mouse.hp <= 50 and mouse.id in self._trap_hit_until):
+        if fragile_guard:
             return self._follow_walked(mouse, goal, planner, turn, reserved)
         pending = self._frontiers.pop(mouse.id, None)
         previous: dict[Vec, Vec] = {}
@@ -707,8 +720,11 @@ class Strategy:
                     continue
                 if p in reserved:
                     continue
-                if planner.is_dead_end_unknown(p):
-                    continue  # skip pocket unknowns                
+                if p != goal and planner.is_dead_end_unknown(p):
+                    continue  # пропускаем тупики и заблокированные области
+                bad = self._bad_goals.get(mouse.id)
+                if bad and turn < bad[1] and distance(p, bad[0]) <= 3 and p != goal:
+                    continue           
                 # Re-scoring only the next few steps favours the safe corridor
                 # behind us at BOTH ends. Keep making measurable progress toward
                 # the same frontier, still checking obstacles and danger each tick.
@@ -722,11 +738,17 @@ class Strategy:
                 if require_gain and gain <= 0 and p != goal:
                     continue
                 overlap = sum(max(0, 12-distance(p, other)) for other in assignments)
-                decay = 0.22 if self.farm else 0.46
+                decay = 0.20 if self.farm else 0.42
                 centre_bonus = 0.0
                 c = self.memory.resolve_center_goal()
                 if c is not None:
-                    centre_bonus = max(0.0, 30.0 - distance(p, c)) * 0.3
+                    cur_c_dist = math.dist(start, c)
+                    nb_c_dist = math.dist(p, c)
+                    center_progress = cur_c_dist - nb_c_dist
+                    # Сильный приоритет клеткам ближе к центру арены
+                    centre_bonus = center_progress * 2.2 - nb_c_dist * 0.08
+                    if nb_c_dist < 45:
+                        centre_bonus += (45.0 - nb_c_dist) * 0.75
                 commit_bonus = 0.0
                 if pending and turn - pending[2] <= 3:
                     prev_target = pending[0]
@@ -734,7 +756,7 @@ class Strategy:
                         commit_bonus = 10.0
                     elif distance(p, prev_target) <= 4:
                         commit_bonus = 5.0
-                score = (2.4*gain - decay*(depth+1) - 1.5*overlap
+                score = (2.2*gain - decay*(depth+1) - 1.5*overlap
                          - risk[p] - 0.85 * planner.active_heat.get(p, 0.0)
                          + centre_bonus + commit_bonus)
                 if self.farm and gain <= 0:
@@ -1030,87 +1052,108 @@ class Strategy:
                           sector: Vec, goal: Vec,
                           reserved_endpoints: set[Vec], *,
                           fragile_guard: bool = False) -> Optional[list[Vec]]:
-        """Step into an unknown cell adjacent to known passable territory.
-
-        BFS stays inside known passable cells (bounded), then scores the
-        unknown neighbours of visited cells by sector alignment, distance,
-        and closeness to the map centre. Pocket unknowns (only one open
-        neighbour) are skipped, and a candidate that continues the previous
-        frontier is boosted so the mouse finishes one branch before trying
-        another.
+        """Step into an unknown cell adjacent to known passable territory,
+        strongly prioritizing progress toward the arena center and skipping
+        wall-surrounded dead-end pockets.
         """
         start = mouse.position
         if start not in self.memory.passable or planner.out_of_time():
             return None
-        if fragile_guard or (mouse.hp <= 50 and mouse.id in self._trap_hit_until):
-            return None  # one more hatch (50) kills: do not probe unknown cells
+        if fragile_guard:
+            return None
         turn = arena.turn_no
         centre = self.memory.resolve_center_goal()
+        cur_center_dist = distance(start, centre) if centre is not None else 0
         pending = self._frontiers.get(mouse.id)
         visited: set[Vec] = {start}
         queue: deque[tuple[Vec, int]] = deque([(start, 0)])
         candidates: dict[Vec, float] = {}
         expansions = 0
-        while queue and expansions < 4000:
+        bad = self._bad_goals.get(mouse.id)
+        while queue and expansions < 4500:
             if expansions % 128 == 0 and planner.out_of_time():
                 return None
             cell, dist = queue.popleft()
             expansions += 1
-            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            for dx, dy in DIRS:
                 nb = (cell[0] + dx, cell[1] + dy)
                 if nb in self.memory.walls or not self.memory.in_bounds(nb):
                     continue
                 if nb in self.memory.passable:
-                    if dist < 40 and nb not in visited:
+                    if dist < 45 and nb not in visited:
                         visited.add(nb)
                         queue.append((nb, dist + 1))
                 elif nb not in self.memory.spawn_cells and nb not in reserved_endpoints:
+                    if bad and turn < bad[1] and distance(nb, bad[0]) <= 3:
+                        continue
                     if planner.is_dead_end_unknown(nb):
-                        continue  # single unknown pocket: skip
-                    delta = sub(nb, mouse.position)
+                        continue  # пропускаем одиночные, групповые тупики и замурованные области
+
+                    delta = sub(nb, start)
                     align = sector[0] * delta[0] + sector[1] * delta[1]
-                    # Count the *open* neighbours of the candidate. A cell
-                    # with many unknown neighbours but few known-passable
-                    # ones is a pocket, not a corridor: penalise, do not bonus.
+
                     open_n = 0
                     known_n = 0
-                    for ddx, ddy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                    unknown_open_n = 0
+                    wall_n = 0
+                    for ddx, ddy in DIRS:
                         q = (nb[0] + ddx, nb[1] + ddy)
-                        if q in self.memory.walls or not self.memory.in_bounds(q):
+                        if q in self.memory.walls or q in self.memory.spawn_cells or not self.memory.in_bounds(q):
+                            wall_n += 1
                             continue
                         open_n += 1
                         if q in self.memory.passable:
                             known_n += 1
+                        elif not planner.is_dead_end_unknown(q):
+                            unknown_open_n += 1
+
+                    # Если нет перспективного продолжения в открытую неизвестную зону,
+                    # или клетка прижата к стене и имеет всего 1 выход в туман — пропускаем.
+                    if unknown_open_n == 0 or (wall_n >= 1 and unknown_open_n <= 1 and known_n >= 1):
+                        continue
+
                     pocket_pen = 0.0
                     if known_n == 0:
-                        pocket_pen += 5.0
+                        pocket_pen += 6.0
+                    elif open_n <= 2 and known_n == 1:
+                        pocket_pen += 7.0
                     elif open_n - known_n >= 3 and known_n <= 1:
-                        pocket_pen += 2.5
+                        pocket_pen += 3.5
+
                     goal_dist = abs(nb[0] - goal[0]) + abs(nb[1] - goal[1])
+
+                    # Глобальный прогресс к центру арены + абсолютная близость к центру
                     centre_bonus = 0.0
                     if centre is not None:
-                        centre_bonus = max(0.0, 35.0 - distance(nb, centre)) * 0.55
+                        nb_center_dist = distance(nb, centre)
+                        center_progress = cur_center_dist - nb_center_dist
+                        centre_bonus = center_progress * 2.4 - nb_center_dist * 0.12
+                        if nb_center_dist < 45:
+                            centre_bonus += (45.0 - nb_center_dist) * 0.85
+
                     commit_bonus = 0.0
                     if pending is not None:
-                        prev_target, prev_len, prev_turn = pending
+                        prev_target, _prev_len, prev_turn = pending
                         if turn - prev_turn <= 3:
                             if distance(nb, prev_target) <= 4:
-                                commit_bonus = 9.0
-                            elif (nb[0] - mouse.position[0]) * (prev_target[0] - mouse.position[0]) \
-                                    + (nb[1] - mouse.position[1]) * (prev_target[1] - mouse.position[1]) > 0:
-                                commit_bonus = 4.0
-                    score = (-goal_dist * 0.55 + align * 0.25
-                             - (dist + 1) * 0.35
-                             + min(known_n, 3) * 1.2 - pocket_pen
+                                commit_bonus = 8.0
+                            elif ((nb[0] - start[0]) * (prev_target[0] - start[0])
+                                  + (nb[1] - start[1]) * (prev_target[1] - start[1]) > 0):
+                                commit_bonus = 3.5
+
+                    score = (-goal_dist * 0.35 + align * 0.15
+                             - (dist + 1) * 0.30
+                             + min(known_n, 3) * 1.1 - pocket_pen
                              + centre_bonus + commit_bonus
                              - planner.active_heat.get(nb, 0.0))
                     if score > candidates.get(nb, -1e18):
                         candidates[nb] = score
+
         bad = self._bad_goals.get(mouse.id)
         trail = self._recent.get(mouse.id, [])
         fallback: Optional[tuple[Vec, list[Vec]]] = None
         for _score, target in sorted(((s, c) for c, s in candidates.items()),
-                                     reverse=True)[:6]:
+                                     reverse=True)[:8]:
             if bad and turn < bad[1] and distance(target, bad[0]) <= 3:
                 continue
             if planner.is_dead_end_unknown(target):
@@ -1145,39 +1188,21 @@ class Strategy:
         if self.memory.size:
             sector = direction_toward(sub(goal, mouse.position))
         if fragile_guard:
-            # A 50-HP mouse without cheese is one hatch from death. Look for
-            # any known cheese on a walked cell before moving along walked
-            # cells toward the goal.
-            has_cheese_visible = False
             if mouse.hp <= 50 and mouse.cheese == 0:
                 cheese_positions = [
                     pos for pos, info in self.memory.resources.items()
                     if info.kind == "cheese" and pos in self.memory.walked
                 ]
                 if cheese_positions:
-                    has_cheese_visible = True
                     cheese_positions.sort(key=lambda p: distance(p, mouse.position))
                     for pos in cheese_positions[:2]:
                         route = self._follow_walked(mouse, pos, planner, turn,
                                                     reserved_endpoints)
                         if route:
                             return route
-            # No visible cheese: keep exploring, but only over already-walked
-            # or spawn-safe cells. Standing still wastes the mouse and the
-            # squad's map coverage. Prefer the centre so a fresh scout can
-            # bring cheese, and avoid pocket frontiers.
             walk_route = self._follow_walked(mouse, goal, planner, turn, reserved_endpoints)
             if walk_route:
                 return walk_route
-            # Nothing walked nearby: take one cautious step toward the centre
-            # over a cell that is at least known passable (not unknown).
-            safe_step = self._safe_step(mouse, planner,
-                                        self.memory.resolve_center_goal(),
-                                        turn, reserved_endpoints,
-                                        fragile_guard=False)
-            if safe_step and all(c in self.memory.passable for c in safe_step):
-                return safe_step
-            return None
         frontier = self._frontier_explore(mouse, arena, planner, sector, goal,
                                           reserved_endpoints,
                                           fragile_guard=fragile_guard)
@@ -1210,8 +1235,7 @@ class Strategy:
         if result is not None and result.steps > 0:
             prefix = self._prefix(result.cells, mouse.speed, reserved_endpoints)
             if prefix:
-                if self.farm and mouse.hp <= 50 and "cap" not in mouse.equipment \
-                        and (mouse.id in self._trap_hit_until or len(arena.mice) >= 2):
+                if fragile_guard:
                     # Keep contiguous walked (or safe-spawn) prefix only.
                     trimmed: list[Vec] = []
                     for c in prefix:
@@ -1306,7 +1330,7 @@ class Strategy:
     # -- main entry -------------------------------------------------------------------
 
     def _track_progress(self, arena: Arena) -> None:
-        """Detect short cycles from observed positions, never proposed paths."""
+        """Detect short cycles and repeated wall bumps from observed positions."""
         turn = arena.turn_no
         if arena.round_id != self.memory.round_id or turn != self.memory.turn_no + 1:
             if arena.round_id == self.memory.round_id and turn == self.memory.turn_no:
@@ -1317,6 +1341,19 @@ class Strategy:
                         for m in arena.mice}
         self._escape_until = {mid: end for mid, end in self._escape_until.items()
                               if mid in self._recent and end >= turn}
+
+        # Реакция на удар в стену: сбрасываем текущую цель и запрещаем
+        # соседние с местом удара клетки на 18 ходов, чтобы избежать "облизывания" стены.
+        for mv in arena.moves:
+            reason = str(mv.get("reason", "")).lower()
+            if "wall" in reason:
+                mid = str(mv.get("mouseId") or mv.get("id") or "")
+                if mid in self._recent:
+                    pos = self._recent[mid][-1]
+                    self._explore_targets.pop(mid, None)
+                    self._frontiers.pop(mid, None)
+                    self._bad_goals[mid] = (pos, turn + 18)
+
         for mid, trail in self._recent.items():
             if len(trail) < 4 or trail[-1] == trail[-2]:
                 continue  # healing, waiting for an exit, etc.
@@ -1324,10 +1361,10 @@ class Strategy:
                 # Detected cycle: escape longer, drop the persistent
                 # explore target/frontier that keeps pulling the mouse
                 # back, and blacklist the anchor cell as a future goal.
-                self._escape_until[mid] = turn + 8
+                self._escape_until[mid] = turn + 10
                 self._explore_targets.pop(mid, None)
                 self._frontiers.pop(mid, None)
-                self._bad_goals[mid] = (trail[-1], turn + 40)
+                self._bad_goals[mid] = (trail[-1], turn + 45)
 
     def _update_visits(self, arena: Arena, consecutive: bool) -> None:
         """Maintain per-mouse sliding visit history of traversed cells."""
@@ -1409,12 +1446,24 @@ class Strategy:
         if turns_left is None:
             turns_left = max(1, self.round_turn_limit - turn + 1)
         planner = Planner(self.memory, first_turn_steps=7, deadline=deadline)
-        planner.cautious_starts = {m.position for m in arena.mice
-                                   if ((m.hp <= 50 or m.coins) and "cap" not in m.equipment)
-                                   or m.id in self._trap_hit_until}
+        has_heal_or_cargo = {
+            m.id for m in arena.mice
+            if m.coins > 0 or self._has_available_heal(m)
+        }
+        planner.cautious_starts = {
+            m.position for m in arena.mice
+            if "cap" not in m.equipment and (
+                m.coins > 0
+                or (m.hp <= 50 and m.id in has_heal_or_cargo)
+                or (m.id in self._trap_hit_until and m.id in has_heal_or_cargo)
+            )
+        }
         if self.farm:
-            planner.fragile_starts = {m.position for m in arena.mice
-                                      if m.hp <= 50 and "cap" not in m.equipment}
+            planner.fragile_starts = {
+                m.position for m in arena.mice
+                if m.hp <= 50 and "cap" not in m.equipment
+                and (m.coins > 0 or self._has_available_heal(m))
+            }
         center = self.memory.resolve_center_goal()
         hunting = bool(self.hunt and arena.size and center and min(arena.size) > 100
                        and not any(distance(m.position, center) <= 35 for m in arena.mice))
@@ -1648,7 +1697,8 @@ class Strategy:
                     prefix = followed
                     goal_used = trail_goal
 
-            home_walked = (self.farm and mouse.coins >= 3 and home is not None
+            home_walked = (self.farm and bool(self.memory.exits) and mouse.coins >= 3
+                           and home is not None
                            and all(c in self.memory.walked
                                    for c in home[:min(len(home), mouse.speed)]))
             if (prefix is None and center and self.memory.size and not home_walked
