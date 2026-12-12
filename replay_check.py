@@ -9,6 +9,7 @@ from contextlib import closing
 from pathlib import Path
 
 from datsescape_bot.state import Arena
+from datsescape_bot.courier import Courier
 from datsescape_bot.strategy import Strategy
 from datsescape_bot.viz_state import HISTORY
 
@@ -35,8 +36,8 @@ def paths(mice, actions):
             for a in actions if "path" in a and 0 <= a["mouse_index"] < len(mice)}
 
 
-def compare(frames, *, hunt=False, farm=False):
-    strategy = Strategy(hunt=hunt, farm=farm)
+def compare(frames, *, hunt=False, farm=False, courier=False):
+    strategy = Courier() if courier else Strategy(hunt=hunt, farm=farm)
     stats = Counter()
     recorded, planned = {}, {}
     walked = set()
@@ -102,7 +103,7 @@ def compare(frames, *, hunt=False, farm=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--round", help="Round id (latest by default)")
-    parser.add_argument("--strategy", choices=("balanced", "hunt", "farm"), default="balanced")
+    parser.add_argument("--strategy", choices=("courier", "balanced", "hunt", "farm"), default="courier")
     args = parser.parse_args()
     path = Path(__file__).resolve().with_name(HISTORY)
     if not path.exists():
@@ -114,7 +115,7 @@ def main():
         rows = db.execute("SELECT data FROM frames WHERE round=? ORDER BY turn",
                           (args.round or latest[0],))
         frames = (json.loads(gzip.decompress(blob)) for blob, in rows)
-        print(json.dumps(compare(frames, hunt=args.strategy == "hunt",
+        print(json.dumps(compare(frames, courier=args.strategy == "courier", hunt=args.strategy == "hunt",
                                   farm=args.strategy == "farm"), indent=2))
 
 

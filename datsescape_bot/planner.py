@@ -77,6 +77,7 @@ class Planner:
                 path, _ = memory._roll(ball, memory.ball_speed)
                 for pos in path:
                     self.escape_lanes[pos] = ball.direction
+        self.blocked_by_start: dict[Vec, set[Vec]] = {}
         self.cautious_starts: set[Vec] = set()
         # Fragile mice (hp <= 50 without cap): one hatch kills, so avoid
         # unwalked shortcuts much harder than healthy carriers do.
@@ -93,6 +94,8 @@ class Planner:
                    avoid_traps: bool = True) -> bool:
         if not self.mem.in_bounds(cell) or cell in self.mem.walls:
             return True
+        if cell != start and cell in self.blocked_by_start.get(start, ()):
+            return True
         if cell != start and cell in self.mem.spawn_cells and start not in self.inside:
             return True
         if avoid_traps and cell != start:
@@ -106,30 +109,15 @@ class Planner:
         if cell in self.mem.passable or cell in self.mem.walls:
             return False
         open_dirs = 0
-        known_passable = 0
-        unknown_neighbours = 0
+        # Deep fog has no known neighbours. That alone says nothing
+        # about whether this is a pocket and must not inflate every A* step.
         for dx, dy in DIRS:
             nb = (cell[0] + dx, cell[1] + dy)
-            if not self.mem.in_bounds(nb) or nb in self.mem.walls:
-                continue
-            open_dirs += 1
-            if nb in self.mem.passable:
-                known_passable += 1
-            elif nb not in self.mem.spawn_cells:
-                unknown_neighbours += 1
-        if open_dirs <= 1:
-            return True
-        # Two open sides but neither is known passable and both are unknown:
-        # a blind pocket -- skip it. Only allow if one side is known passable
-        # (a real corridor mouth) or the cell touches a walked cell.
-        if known_passable == 0 and unknown_neighbours >= 2:
-            return True
-        # Two open sides, neither known passable, but only one unknown
-        # neighbour means the other side is a spawn cell or out of bounds:
-        # still a dead end.
-        if known_passable == 0 and unknown_neighbours <= 1:
-            return True
-        return False
+            if self.mem.in_bounds(nb) and nb not in self.mem.walls and nb not in self.mem.spawn_cells:
+                open_dirs += 1
+                if open_dirs >= 2:
+                    return False
+        return True
 
     def dash_path_safe(self, cells: list[Vec]) -> bool:
         """A dash may only travel over ground the squad has actually seen."""
@@ -197,7 +185,7 @@ class Planner:
         # like an unseen step there (including cautious/fragile penalty), and
         # break ties towards the goal so A* does not flood a huge rectangle.
         extra = 4.5 if fragile else (2.5 if cautious else 0.0)
-        weight = (1.0 + min(2.0, self.UNKNOWN_PENALTY + extra)
+        weight = (1.0 + self.UNKNOWN_PENALTY + extra
                   if distance(start, goal) > 40 else 1.0)
 
         # Bound the search so an unreachable goal cannot burn the whole

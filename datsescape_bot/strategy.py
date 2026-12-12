@@ -144,7 +144,7 @@ class Strategy:
 
     def _plan_dashes(self, arena: Arena, planner: Planner,
                      returning: set[str], *, hunting: bool = False,
-                     farming: bool = False
+                     farming: bool = False, coordinated: bool = False
                      ) -> tuple[dict[str, dict], set[Vec]]:
         turn = arena.turn_no
         plans: list[tuple[float, Enemy, list[dict]]] = []
@@ -162,7 +162,7 @@ class Strategy:
                     continue  # keep spawn protection and healing supplies;
                     # farm may still spend immunity, but only on a lethal
                     # plan or a laden target (see plan gates below)
-                if self._is_fragile_guard(mouse, arena) and mouse.dash_cooldown == 0:
+                if (farming or mouse.coins) and self._is_fragile_guard(mouse, arena) and mouse.dash_cooldown == 0:
                     # A fragile mouse may still dash if the target cannot
                     # counter-kill it (e.g. enemy cooldown > 0 and we have
                     # immunity). Otherwise keep it out of the front line.
@@ -193,7 +193,10 @@ class Strategy:
                 # then the target is no longer in front of the head: the
                 # dash misses, cheese is lost, cooldown starts. Only fire
                 # over ground we have walked or seen.
-                if not planner.dash_path_safe(result.cells):
+                # A visible enemy exactly two squares straight ahead also
+                # confirms the intervening square on sparse snapshots.
+                straight = (result.steps == 1 and sub(staging, mouse.position) == mouse.facing)
+                if not straight and not planner.dash_path_safe(result.cells):
                     continue
                 boost = False
                 if result.steps > mouse.dash_range:
@@ -208,7 +211,10 @@ class Strategy:
                 if any(self.memory.trap_is_active(c, turn) for c in trap_cells):
                     continue
                 dmg = damage_for(mouse.facing, enemy.facing)
-                if hunting and mouse.immunity_turns > 1 and dmg < enemy.hp:
+                if coordinated and (any(p in self.memory.suspect for p in result.cells)
+                                    or staging in planner._danger):
+                    continue
+                if hunting and not coordinated and mouse.immunity_turns > 1 and dmg < enemy.hp:
                     continue  # only break fresh protection for a finishing blow
                 candidates.append({
                     "mouse": mouse, "path": result.cells, "steps": result.steps,
@@ -292,6 +298,19 @@ class Strategy:
                 score = (1000 - 100 * len(chosen) - sum(c["steps"] for c in chosen)
                          if hunting else loot_value + total - sum(8 for c in chosen if c["boost"]))
                 plans.append((score, enemy, chosen))
+                continue
+
+            if coordinated:
+                # No solo chip attacks. A pair can pressure an isolated foe
+                # when the combined hit takes at least half its remaining HP.
+                group = [c for c in candidates if not c["mouse"].coins and not c["boost"]]
+                damage = sum(c["damage"] for c in group)
+                if group and "armor" in enemy.equipment:
+                    damage -= group[0]["damage"]
+                if (len(group) >= 2 and damage * 2 >= enemy.hp
+                        and not any(e is not enemy and distance(e.position, enemy.position) <= 10
+                                    for e in arena.enemies)):
+                    plans.append((damage, enemy, group))
                 continue
 
             if hunting:
@@ -419,8 +438,7 @@ class Strategy:
             return False
         return True
 
-    @staticmethod
-    def _select_vanguards(arena: Arena, center: Optional[Vec]) -> tuple[Optional[Mouse], set[str]]:
+    def _select_vanguards(self, arena: Arena, center: Optional[Vec]) -> tuple[Optional[Mouse], set[str]]:
         """Pick 1-2 point scouts in farm mode so the squad shares one walked trail."""
         if not arena.mice:
             return None, set()
@@ -597,7 +615,7 @@ class Strategy:
 
     def _send_scout(self, carrier: Mouse, route: list[Vec], scouts: list[Mouse],
                     planner: Planner, turn: int, reserved: set[Vec],
-                    actions: dict[str, dict]) -> list[Vec]:
+                    actions: dict[str, dict], crossings: Optional[set[Vec]] = None) -> list[Vec]:
         """Let a nearby empty scout traverse an untested stretch one tick ahead."""
         first = next((i for i, p in enumerate(route) if p not in self.memory.walked), None)
         if first is None or turn - self._last_yield.get(carrier.id, -10) < 2:
@@ -611,14 +629,17 @@ class Strategy:
                     or planner.out_of_time()):
                 continue
             approach = planner.find_path(scout.position, route[first], turn, max_expansions=80)
-            if approach is None:
+            if approach is None or any(c not in self.memory.passable for c in approach.cells[:-1]):
                 continue
             path = (approach.cells + route[first+1:])[:scout.speed]
+            # The suffix was planned for the carrier, not the scout.
+            if any(c in planner.blocked_by_start.get(scout.position, ()) for c in path):
+                continue
             if (not path or len(set(path)) != len(path) or scout.position in path
                     or any(c in planner._danger or c in self.memory.suspect for c in path)):
                 continue
             path = self._prefix(path, scout.speed, reserved | {carrier.position})
-            if not path or route[first] not in path:
+            if not path or route[first] not in path or (crossings and crossings.intersection(path)):
                 continue
             actions[scout.id] = {"id": scout.id, "path": [list(c) for c in path]}
             reserved.add(path[-1])
@@ -636,16 +657,8 @@ class Strategy:
         Search known corridors first and probe only the final unknown cell.
         """
         start = mouse.position
-        if fragile_guard:
+        if fragile_guard or (mouse.hp <= 50 and mouse.id in self._trap_hit_until):
             return self._follow_walked(mouse, goal, planner, turn, reserved)
-        if mouse.hp <= 50 and mouse.id in self._trap_hit_until:
-            # Recently trapped and fragile: do not probe *unknown* cells,
-            # but still move along known corridors toward the goal.
-            walked = self._follow_walked(mouse, goal, planner, turn, reserved)
-            if walked:
-                return walked
-            # fall through: BFS below, but only expand into known passable
-            # cells (unknown expansion is suppressed later).
         pending = self._frontiers.pop(mouse.id, None)
         previous: dict[Vec, Vec] = {}
         risk = {start: 0.0}
@@ -660,7 +673,6 @@ class Strategy:
         retracing: set[Vec] = set()
         cautious = start in planner.cautious_starts
         fragile = start in planner.fragile_starts
-        known_only = (mouse.hp <= 50 and mouse.id in self._trap_hit_until)
         depth_limit = 95 if self.farm else 50
         visited_limit = 7500 if self.farm else 3500
         queue = deque([(start, 0)])
@@ -697,8 +709,6 @@ class Strategy:
                     continue
                 if planner.is_dead_end_unknown(p):
                     continue  # skip pocket unknowns                
-                if known_only and p not in self.memory.passable:
-                    continue
                 # Re-scoring only the next few steps favours the safe corridor
                 # behind us at BOTH ends. Keep making measurable progress toward
                 # the same frontier, still checking obstacles and danger each tick.
@@ -1560,7 +1570,7 @@ class Strategy:
 
             going_home = mouse.id in returning
             home = home_paths.get(mouse.id)
-            fragile_guard = self._is_fragile_guard(
+            fragile_guard = bool(self.memory.size or self.memory.walked) and self._is_fragile_guard(
                 mouse, arena, lead_scout.id if lead_scout else None
             )
             reserve_convoy = (

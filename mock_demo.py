@@ -11,7 +11,7 @@ the mouse collects coins, fills up, returns to the centre and evacuates.
 from __future__ import annotations
 
 from datsescape_bot.state import Arena
-from datsescape_bot.strategy import Strategy
+from datsescape_bot.courier import Courier
 
 START = (2, 5)
 CENTER = (28, 5)
@@ -20,7 +20,7 @@ VEC_TO_NAME = {(1, 0): "right", (-1, 0): "left",
 
 
 def main() -> None:
-    strat = Strategy()
+    strat = Courier()
     pos, facing = START, "right"
     hp, carried, cheese = 100, 0, 0
     score = 0
