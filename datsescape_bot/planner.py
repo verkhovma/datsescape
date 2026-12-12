@@ -19,6 +19,7 @@ Design choices driven by the rules:
 from __future__ import annotations
 
 import heapq
+import time
 from dataclasses import dataclass
 from typing import Optional
 
@@ -26,6 +27,10 @@ from .memory import MapMemory
 from .state import Vec
 
 DIRS: tuple[Vec, ...] = ((1, 0), (-1, 0), (0, 1), (0, -1))
+
+
+def distance(a: Vec, b: Vec) -> int:
+    return abs(a[0] - b[0]) + abs(a[1] - b[1])
 
 
 @dataclass
@@ -44,10 +49,15 @@ class Planner:
     BALL_DANGER_PENALTY = 6.0
     BALL_CORRIDOR_PENALTY = 3.0
 
-    def __init__(self, memory: MapMemory, first_turn_steps: int = 5) -> None:
+    def __init__(self, memory: MapMemory, first_turn_steps: int = 5, *,
+                 deadline: Optional[float] = None) -> None:
         self.mem = memory
+        self.deadline = deadline
         self.first_turn_steps = first_turn_steps
         self._danger: set[Vec] = memory.danger_cells_next_turn()
+
+    def out_of_time(self) -> bool:
+        return self.deadline is not None and time.monotonic() >= self.deadline
 
     # -- cell classification ---------------------------------------------------
 
@@ -57,7 +67,7 @@ class Planner:
             return True
         if cell != start and cell in self.mem.spawn_cells:
             return True
-        if avoid_traps and cell != goal and cell != start:
+        if avoid_traps and cell != start:
             if self.mem.trap_is_active(cell, turn):
                 return True
             if self.mem.trap_reactivates_next_turn(cell, turn):
@@ -88,8 +98,11 @@ class Planner:
             return None
         avoid_endpoints = avoid_endpoints or set()
 
-        def h(c: Vec) -> int:
-            return abs(c[0] - goal[0]) + abs(c[1] - goal[1])
+        # Long routes cross hundreds of unseen cells. Price the heuristic
+        # like an unseen step there, and break ties towards the goal. This
+        # trades optimality for progress instead of flooding a huge rectangle.
+        # Local routes (including dashes) keep the admissible heuristic.
+        weight = 1.0 + self.UNKNOWN_PENALTY if distance(start, goal) > 40 else 1.0
 
         # Bound the search so an unreachable goal cannot burn the whole
         # turn budget wandering an effectively infinite unknown plane.
@@ -106,14 +119,17 @@ class Planner:
             miny, maxy = min(start[1], goal[1]) - 60, max(start[1], goal[1]) + 60
 
         open_heap: list[tuple[float, float, Vec]] = []
-        heapq.heappush(open_heap, (h(start), 0.0, start))
+        heapq.heappush(open_heap, (weight * distance(start, goal), 0.0, start))
         came_from: dict[Vec, Optional[Vec]] = {start: None}
         g_score: dict[Vec, float] = {start: 0.0}
         depth_of: dict[Vec, int] = {start: 0}
         expansions = 0
 
         while open_heap:
-            _, g, cur = heapq.heappop(open_heap)
+            if expansions % 128 == 0 and self.out_of_time():
+                return None
+            _, negative_g, cur = heapq.heappop(open_heap)
+            g = -negative_g
             if g > g_score.get(cur, float("inf")) + 1e-9:
                 continue
             if cur == goal:
@@ -141,7 +157,7 @@ class Planner:
                     g_score[nb] = ng
                     depth_of[nb] = depth_of[cur] + 1
                     came_from[nb] = cur
-                    heapq.heappush(open_heap, (ng + h(nb), ng, nb))
+                    heapq.heappush(open_heap, (ng + weight * distance(nb, goal), -ng, nb))
         return None
 
     def route_steps(self, start: Vec, goal: Vec, turn: int) -> Optional[int]:

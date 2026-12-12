@@ -70,6 +70,7 @@ class MapMemory:
         self.balls: list[BallInfo] = []
         self.center_hint: Optional[Vec] = None
         self.center_estimate: Optional[Vec] = None
+        self._ruled_out_exits: set[Vec] = set()
         self._prev_own_count = 0
         self._bounds: Optional[tuple[int, int, int, int]] = None  # minx,miny,maxx,maxy
         self.turn_no = 0
@@ -261,21 +262,27 @@ class MapMemory:
         return self.center_estimate
 
     def resolve_center_goal(self) -> Optional[Vec]:
-        """Best cell to route to as 'the exit' right now.
-
-        Prefer the explicit hint; otherwise the bounding-box centre, snapped
-        to the nearest known passable cell if the estimate itself is a wall
-        or is not known yet.  This is a heuristic until real exploration
-        reveals the middle of the round map.
-        """
+        """Probe cells near the fitted centre until the exit is found."""
         est = self.update_center_estimate()
+        if self.center_hint is not None:
+            return self.center_hint
         if est is None:
             return None
-        if est not in self.walls:
-            return est
-        if not self.passable:
-            return est
-        return min(self.passable, key=lambda c: abs(c[0] - est[0]) + abs(c[1] - est[1]))
+        # The initial bounding box is usually centred on spawn. Use it as
+        # a fallback only once both spans reach the minimum fitted diameter.
+        if self.circle_center is None and self._bounds is not None:
+            x0, y0, x1, y1 = self._bounds
+            if min(x1 - x0, y1 - y0) < 100:
+                return None
+        for radius in range(21):
+            for dx in range(-radius, radius + 1):
+                dy = radius - abs(dx)
+                for y in (est[1] - dy, est[1] + dy):
+                    cell = (est[0] + dx, y)
+                    if (cell not in self.walls and cell not in self.spawn_cells
+                            and cell not in self._ruled_out_exits and cell not in self.traps):
+                        return cell
+        return None
 
     # -- traps ---------------------------------------------------------------
 
@@ -331,6 +338,8 @@ class MapMemory:
 
         # Spawn detection: a fresh squad appears together.
         own_positions = [m.position for m in arena.mice]
+        # A mouse still on the map at the next tick did not evacuate here.
+        self._ruled_out_exits.update(own_positions)
         if self._prev_own_count == 0 and own_positions:
             self.spawn_cells.update(own_positions)
         # Also seed spawns on the very first turn of a round.

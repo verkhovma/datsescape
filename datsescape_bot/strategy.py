@@ -20,11 +20,12 @@ target cell approached along the attacker's current facing.
 from __future__ import annotations
 
 import math
+import time
 from collections import deque
 from typing import Optional
 
 from .memory import MapMemory
-from .planner import Planner, validate_path
+from .planner import Planner, distance, validate_path
 from .state import Arena, Enemy, Mouse, Vec, direction_toward, neg, sub, vec_name
 
 SECTORS: tuple[Vec, ...] = (
@@ -48,22 +49,14 @@ def damage_for(attacker_facing: Vec, target_facing: Vec) -> int:
 class Strategy:
     def __init__(self, memory: Optional[MapMemory] = None, *,
                  round_turn_limit: int = 900,
-                 home_deadline_turn: int = 868) -> None:
+                 home_deadline_turn: Optional[int] = None) -> None:
         self.memory = memory or MapMemory()
         self.round_turn_limit = round_turn_limit
-        self.home_deadline_turn = home_deadline_turn
+        self.home_deadline_turn = (round_turn_limit - 32 if home_deadline_turn is None
+                                   else home_deadline_turn)
         self._explore_targets: dict[str, tuple[Vec, int]] = {}
-        self._route_cache: dict[tuple[Vec, Vec], Optional[int]] = {}
-        self._cache_turn = -1
 
     # -- helpers ---------------------------------------------------------------
-
-    def _route_steps(self, planner: Planner, start: Vec, goal: Vec, turn: int) -> Optional[int]:
-        key = (start, goal)
-        if key not in self._route_cache:
-            result = planner.find_path(start, goal, turn)
-            self._route_cache[key] = result.steps if result else None
-        return self._route_cache[key]
 
     @staticmethod
     def _prefix(cells: list[Vec], limit: int, reserved: set[Vec]) -> Optional[list[Vec]]:
@@ -72,23 +65,17 @@ class Strategy:
                 return cells[:n]
         return None
 
-    def _can_evacuate_now(self, planner: Planner, mouse: Mouse,
-                          center: Optional[Vec], turn: int) -> bool:
-        if center is None or mouse.coins <= 0:
-            return False
-        steps = self._route_steps(planner, mouse.position, center, turn)
-        return steps is not None and steps <= mouse.speed
-
-    def _wants_return(self, mouse: Mouse, turn: int) -> bool:
-        if mouse.coins >= mouse.coin_capacity and mouse.coins > 0:
-            return True
-        if mouse.coins > 0 and turn >= self.home_deadline_turn:
-            return True
-        if mouse.coins >= 3 and mouse.hp <= 40:
-            return True
-        if mouse.coins >= 2 and mouse.hp <= 30 and mouse.cheese == 0:
-            return True
-        return False
+    def _wants_return(self, mouse: Mouse, steps: int, turns_left: int) -> bool:
+        travel = math.ceil(steps / max(1, mouse.speed))
+        # Leave room for unseen detours and a queue at the single exit.
+        reserve = max(4, math.ceil(travel * 0.25))
+        return mouse.coins > 0 and (
+            mouse.coins >= mouse.coin_capacity
+            or turns_left <= self.round_turn_limit - self.home_deadline_turn + 1
+            or turns_left <= travel + reserve
+            or (mouse.coins >= 3 and mouse.hp <= 40)
+            or (mouse.coins >= 2 and mouse.hp <= 30 and mouse.cheese == 0)
+        )
 
     @staticmethod
     def _best_threat(mouse: Mouse, enemies: list[Enemy]) -> Optional[tuple[int, Vec, Enemy]]:
@@ -119,7 +106,7 @@ class Strategy:
     # -- combat ------------------------------------------------------------------
 
     def _plan_dashes(self, arena: Arena, planner: Planner,
-                     center: Optional[Vec]) -> tuple[dict[str, dict], set[Vec]]:
+                     returning: set[str]) -> tuple[dict[str, dict], set[Vec]]:
         turn = arena.turn_no
         plans: list[tuple[float, Enemy, list[dict]]] = []
 
@@ -132,13 +119,13 @@ class Strategy:
                     continue
                 if mouse.dash_cooldown > 0:
                     continue  # live server field dashCooldown forbids the dash
-                if mouse.coins >= mouse.coin_capacity and self._can_evacuate_now(
-                        planner, mouse, center, turn):
-                    continue  # do not sacrifice a sure evacuation for a dash
-                staging = sub(enemy.position, mouse.facing)
-                if staging in self.memory.walls:
+                if mouse.id in returning:
                     continue
-                result = planner.find_path(mouse.position, staging, turn)
+                staging = sub(enemy.position, mouse.facing)
+                reach = mouse.boosted_dash_range if mouse.cheese else mouse.dash_range
+                if distance(mouse.position, staging) > reach or staging in self.memory.walls:
+                    continue
+                result = planner.find_path(mouse.position, staging, turn, max_expansions=450)
                 if result is None:
                     continue
                 boost = False
@@ -262,33 +249,52 @@ class Strategy:
 
     def _best_loot(self, mouse: Mouse, planner: Planner, center: Optional[Vec],
                    turn: int, reserved_endpoints: set[Vec],
-                   reserved_targets: set[Vec]) -> Optional[tuple[Vec, list[Vec]]]:
-        rough: list[tuple[float, Vec, str, int]] = []
+                   reserved_targets: set[Vec], turns_left: int,
+                   home_distances: dict[Vec, Optional[int]]) -> Optional[tuple[Vec, list[Vec]]]:
+        rough: list[tuple[float, Vec, int]] = []
         for pos, info in self.memory.resources.items():
             if pos in self.memory.walls or pos in reserved_targets:
                 continue
+            if turns_left <= 4 and center is not None and info.kind not in ("coins", "bag"):
+                continue  # equipment and cheese disappear on evacuation
             value = self._loot_value(mouse, info.kind, info.amount)
             if value is None:
                 continue
-            manhattan = abs(pos[0] - mouse.position[0]) + abs(pos[1] - mouse.position[1])
-            rough.append((value - manhattan * 1.2, pos, info.kind, value))
+            # Upper bound on the final score, even with a perfect route.
+            d = distance(pos, mouse.position)
+            home = distance(pos, center) if center is not None else 0
+            upper = value - d - min(home, 80) * 0.08 + (5 if d == 0 else 0)
+            if upper > 0:
+                rough.append((upper, pos, value))
         rough.sort(reverse=True)
 
         best: Optional[tuple[float, Vec, list[Vec]]] = None
-        for _rough, pos, _kind, value in rough[:18]:
-            result = planner.find_path(mouse.position, pos, turn)
+        for upper, pos, value in rough[:18]:
+            if planner.out_of_time() or (best is not None and upper <= best[0]):
+                break
+            result = planner.find_path(mouse.position, pos, turn, max_expansions=1800)
             if result is None:
                 continue
             if result.steps <= mouse.speed and pos in reserved_endpoints:
                 continue
             home_steps = 0
             if center is not None and pos != center:
-                hs = self._route_steps(planner, pos, center, turn)
-                home_steps = hs if hs is not None else 10 * (
-                    abs(pos[0] - center[0]) + abs(pos[1] - center[1]))
-                turns_needed = math.ceil((result.steps + home_steps) / max(1, mouse.speed))
-                if turn + turns_needed > self.round_turn_limit - 4:
-                    continue  # cannot deliver before the round ends
+                # Pickup consumes the end of a turn. Unused movement cannot
+                # be spent walking home until the following tick.
+                speed = max(1, mouse.speed)
+                remaining = turns_left - max(1, math.ceil(result.steps / speed))
+                home_steps = distance(pos, center)
+                if home_steps > remaining * speed:
+                    continue
+                # With ample time the lower bound is enough for scoring.
+                # Only spend a second search on a tight delivery window.
+                if remaining * speed <= home_steps * 2 + 40:
+                    if pos not in home_distances:
+                        home_distances[pos] = planner.route_steps(pos, center, turn)
+                    exact = home_distances[pos]
+                    if exact is None or exact > remaining * speed:
+                        continue
+                    home_steps = exact
             trap_hits = sum(1 for c in result.cells if c in self.memory.traps)
             # Home distance must not drown out nearby loot: early in a round
             # the centre estimate is little better than a guess, and live
@@ -347,7 +353,7 @@ class Strategy:
         through walls the planner merely assumes are passable.
         """
         start = mouse.position
-        if start not in self.memory.passable:
+        if start not in self.memory.passable or planner.out_of_time():
             return None
         turn = arena.turn_no
         visited: set[Vec] = {start}
@@ -355,6 +361,8 @@ class Strategy:
         candidates: dict[Vec, float] = {}
         expansions = 0
         while queue and expansions < 4000:
+            if expansions % 128 == 0 and planner.out_of_time():
+                return None
             cell, dist = queue.popleft()
             expansions += 1
             for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
@@ -414,6 +422,8 @@ class Strategy:
             if prefix:
                 return prefix
 
+        if planner.out_of_time():
+            return None
         # Frontier fallback: known passable cell with unknown neighbours,
         # roughly in this mouse's sector.
         candidates: list[tuple[float, Vec]] = []
@@ -442,6 +452,9 @@ class Strategy:
                    turn: int, reserved_endpoints: set[Vec]) -> Optional[list[Vec]]:
         order = [mouse.facing, (mouse.facing[1], -mouse.facing[0]),
                  (-mouse.facing[1], mouse.facing[0]), neg(mouse.facing)]
+        if center is not None:
+            order.sort(key=lambda d: distance((mouse.position[0] + d[0],
+                                               mouse.position[1] + d[1]), center))
         for d in order:
             cell = (mouse.position[0] + d[0], mouse.position[1] + d[1])
             if planner.is_blocked(cell, start=mouse.position, goal=cell, turn=turn):
@@ -455,13 +468,18 @@ class Strategy:
 
     # -- main entry -------------------------------------------------------------------
 
-    def plan_turn(self, arena: Arena) -> tuple[dict, dict[str, dict]]:
-        if arena.turn_no != self._cache_turn:
-            self._route_cache.clear()
-            self._cache_turn = arena.turn_no
+    def plan_turn(self, arena: Arena, *, turns_left: Optional[int] = None
+                  ) -> tuple[dict, dict[str, dict]]:
+        # Shared search budget across the squad. Leave time for the POST.
+        budget = 1.0 if arena.next_turn_in is None else min(1.0, max(0, arena.next_turn_in - 0.2))
+        deadline = time.monotonic() + budget
+        if arena.round_id != self.memory.round_id:
+            self._explore_targets.clear()
         self.memory.update(arena)
         turn = arena.turn_no
-        planner = Planner(self.memory, first_turn_steps=7)
+        if turns_left is None:
+            turns_left = max(1, self.round_turn_limit - turn + 1)
+        planner = Planner(self.memory, first_turn_steps=7, deadline=deadline)
         center = self.memory.resolve_center_goal()
 
         actions: dict[str, dict] = {}
@@ -472,26 +490,38 @@ class Strategy:
             return {"roundId": arena.round_id, "turnNo": turn, "mice": []}, actions
 
         # 1) Recall a crippled remnant instead of losing the rest for nothing.
-        if len(arena.mice) <= 3 \
+        if turns_left > 33 and len(arena.mice) <= 3 \
                 and all(m.hp <= 60 for m in arena.mice) \
                 and not any(m.cheese > 0 and m.hp <= 50 for m in arena.mice) \
-                and sum(m.coins for m in arena.mice) < 3 \
-                and not any(m.coins >= 2 and self._can_evacuate_now(planner, m, center, turn)
-                            for m in arena.mice):
+                and not any(m.coins for m in arena.mice):
             for m in arena.mice:
                 actions[m.id] = {"id": m.id, "recall": True}
                 self.memory.last_paths[m.id] = []
             return self._payload(arena, actions), actions
 
+        # Plan the richest carriers first. Reuse the actual path for movement.
+        home_paths: dict[str, list[Vec]] = {}
+        returning: set[str] = set()
+        if center is not None:
+            for m in sorted(arena.mice, key=lambda m: (-m.coins, m.id)):
+                if not m.coins and turns_left > 4:
+                    continue
+                route = planner.find_path(m.position, center, turn)
+                if route is not None:
+                    home_paths[m.id] = route.cells
+                steps = route.steps if route else distance(m.position, center)
+                if self._wants_return(m, steps, turns_left):
+                    returning.add(m.id)
+
         # 2) Dash attacks.
-        dash_actions, dash_reserved = self._plan_dashes(arena, planner, center)
+        dash_actions, dash_reserved = self._plan_dashes(arena, planner, returning)
         actions.update(dash_actions)
         reserved_endpoints |= dash_reserved
 
         # 3) Turn-to-face defence and healing for the rest (weakest first).
         for mouse in sorted((m for m in arena.mice if m.id not in actions),
                             key=lambda m: (m.hp, m.id)):
-            if self._can_evacuate_now(planner, mouse, center, turn):
+            if mouse.id in home_paths and len(home_paths[mouse.id]) <= mouse.speed:
                 continue
             threat = self._best_threat(mouse, arena.enemies)
             if threat is not None and mouse.hp <= 70:
@@ -510,23 +540,16 @@ class Strategy:
 
         # 4) Movement: returners first, then the richest, then the weakest.
         movers = [m for m in arena.mice if m.id not in actions]
-        movers.sort(key=lambda m: (0 if self._wants_return(m, turn) else 1,
+        movers.sort(key=lambda m: (0 if m.id in returning else 1,
                                    -m.coins, m.hp, m.id))
+        home_distances: dict[Vec, Optional[int]] = {}
         for mouse in movers:
             prefix: Optional[list[Vec]] = None
             goal_used: Optional[Vec] = None
 
-            if center is not None and self._wants_return(mouse, turn):
-                result = planner.find_path(mouse.position, center, turn)
-                if result is not None:
-                    if result.steps == 0:
-                        prefix = []
-                    else:
-                        prefix = self._prefix(result.cells, mouse.speed, reserved_endpoints)
-                    goal_used = center
-
-            if prefix is None and mouse.hp <= 50 \
-                    and not (center is not None and self._wants_return(mouse, turn)):
+            going_home = mouse.id in returning
+            home = home_paths.get(mouse.id)
+            if mouse.hp <= 50 and not going_home and not planner.out_of_time():
                 # Hurt and threatened: break away instead of exploring past
                 # the attacker (live mouse was farmed to death in a corridor
                 # by repeated dashes while it kept scouting east).
@@ -542,18 +565,27 @@ class Strategy:
                                               reserved_endpoints)
                         goal_used = flee_goal
 
-            if prefix is None and not (center is not None and self._wants_return(mouse, turn)):
+            if prefix is None and not going_home and not planner.out_of_time():
                 loot = self._best_loot(mouse, planner, center, turn,
-                                       reserved_endpoints, reserved_targets)
+                                       reserved_endpoints, reserved_targets,
+                                       turns_left, home_distances)
                 if loot is not None:
                     goal_used, cells = loot
                     prefix = [] if not cells else self._prefix(
                         cells, mouse.speed, reserved_endpoints)
 
-            if prefix is None:
+            # With nothing worth collecting, cash in nearby partial loads.
+            # An empty mouse also scores one point on the last few turns.
+            if prefix is None and home is not None and (
+                    going_home or len(home) <= mouse.speed or turns_left <= 4):
+                prefix = self._prefix(home, mouse.speed, reserved_endpoints) or []
+                goal_used = center
+
+            if prefix is None and not planner.out_of_time():
                 prefix = self._explore(mouse, arena, planner, reserved_endpoints)
             if prefix is None:
-                prefix = self._safe_step(mouse, planner, center, turn, reserved_endpoints)
+                prefix = self._safe_step(mouse, planner, center if going_home else None,
+                                         turn, reserved_endpoints)
 
             if prefix:
                 if not validate_path(mouse.position, prefix, mouse.speed):
@@ -564,8 +596,7 @@ class Strategy:
                 if goal_used is not None:
                     reserved_targets.add(goal_used)
             elif prefix == []:
-                # Already standing on the goal (loot here / at the centre):
-                # waiting picks the loot up at the end of the turn.
+                # Wait for pickup or for the exit to clear.
                 reserved_endpoints.add(mouse.position)
                 if goal_used is not None:
                     reserved_targets.add(goal_used)

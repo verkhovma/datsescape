@@ -52,6 +52,49 @@ def _is_no_active_game(exc: ApiError) -> bool:
     return "no active game" in str(payload).lower()
 
 
+class RoundTimer:
+    """Estimate remaining moves using server UTC and observed tick boundaries."""
+
+    def __init__(self) -> None:
+        self.end: Optional[float] = None
+        self.first_tick: Optional[tuple[int, float]] = None
+
+    def sync(self, schedule: object, received_at: float) -> None:
+        if not isinstance(schedule, dict):
+            return
+        now = _parse_utc(schedule.get("now"))
+        if now is None:
+            return
+        rounds = schedule.get("rounds")
+        if not isinstance(rounds, list):
+            return
+        for entry in rounds:
+            if not isinstance(entry, dict) or entry.get("status") != "active":
+                continue
+            end = _parse_utc(entry.get("endAt"))
+            if end is not None and end > now:
+                self.end = received_at + (end - now).total_seconds()
+                return
+
+    def turns_left(self, arena: Arena, fetched_at: float) -> Optional[int]:
+        if arena.next_turn_in is None:
+            return None
+        tick = fetched_at + arena.next_turn_in
+        if self.first_tick is None:
+            self.first_tick = arena.turn_no, tick
+        first_turn, first_time = self.first_tick
+        elapsed_turns = arena.turn_no - first_turn
+        period = 1.5
+        if elapsed_turns >= 3:
+            measured = (tick - first_time) / elapsed_turns
+            if measured > 0:
+                period = measured
+        if self.end is None:
+            return None
+        # The current action counts even when this tick ends the round.
+        return 1 + max(0, round((self.end - tick) / period))
+
+
 class Runner:
     def __init__(self, client: GameClient, strategy: Strategy, *,
                  dry_run: bool = False,
@@ -68,6 +111,14 @@ class Runner:
         self.viz_every = max(1, viz_every)
         self._pending: Optional[Arena] = None
         self._circle_logged_round: Optional[str] = None
+        self._timer = RoundTimer()
+
+    def _sync_timer(self) -> None:
+        try:
+            schedule = self.client.get_rounds()
+            self._timer.sync(schedule, time.monotonic())
+        except Exception as exc:
+            log.warning("schedule unavailable, using configured turn limit: %r", exc)
 
     def _next_round_start(self, exc: ApiError) -> Optional[tuple[datetime, str]]:
         now = datetime.now(timezone.utc)
@@ -146,7 +197,8 @@ class Runner:
             self._pending = fresh  # already next turn; use it in the main loop
             return
         try:
-            fresh_payload, _ = self.strategy.plan_turn(fresh)
+            left = self._timer.turns_left(fresh, time.monotonic())
+            fresh_payload, _ = self.strategy.plan_turn(fresh, turns_left=left)
             self.client.post_move(fresh_payload)
             log.info("recovered turn %s after refetch", fresh.turn_no)
         except Exception as exc:
@@ -156,11 +208,13 @@ class Runner:
         turns_done = 0
         last_turn_key: Optional[tuple[str, int]] = None
         try:
+            self._sync_timer()
             while self.max_turns is None or turns_done < self.max_turns:
                 try:
                     arena = self._fetch_arena()
                 except ApiError as exc:
                     if self.wait_for_round and _is_no_active_game(exc):
+                        self._timer = RoundTimer()
                         self._wait_for_round_start(exc)
                         continue
                     log.warning("GET /api/arena HTTP %s: %s (retrying in 1s)",
@@ -178,14 +232,18 @@ class Runner:
                     wait = arena.next_turn_in
                     time.sleep(min(max(wait or 0.2, 0.15), 2.0))
                     continue
+                new_round = last_turn_key is None or last_turn_key[0] != arena.round_id
+                if new_round and last_turn_key is not None:
+                    self._timer = RoundTimer()
                 last_turn_key = key
                 fetched_at = time.monotonic()
-                log.info("turn %s round %r: %d mice, %d enemies, %d coins visible",
+                left = self._timer.turns_left(arena, fetched_at)
+                log.info("turn %s round %r: %d mice, %d enemies, %d coins visible, turns left ~%s",
                          arena.turn_no, arena.round_id, len(arena.mice),
-                         len(arena.enemies), len(arena.coins))
+                         len(arena.enemies), len(arena.coins), left if left is not None else "?")
 
                 try:
-                    payload, _actions = self.strategy.plan_turn(arena)
+                    payload, _actions = self.strategy.plan_turn(arena, turns_left=left)
                 except Exception:
                     log.exception("planning failed; sending empty move (all wait)")
                     payload = {"roundId": arena.round_id,
@@ -201,8 +259,14 @@ class Runner:
                              mem.circle_radius, mem.circle_coverage,
                              f"{mem.circle_rms:.2f}" if mem.circle_rms is not None else "?")
 
+                log.info("planned %d actions in %.1f ms", len(payload["mice"]),
+                         (time.monotonic() - fetched_at) * 1000)
                 self._post(arena, payload)
                 turns_done += 1
+                # On a round transition refresh after sending the first move,
+                # keeping the extra request off the decision path.
+                if new_round and self._timer.end is None and self._pending is None:
+                    self._sync_timer()
 
                 if self.viz_path and turns_done % self.viz_every == 0:
                     try:

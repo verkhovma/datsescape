@@ -390,6 +390,9 @@ class RunnerSmokeTests(unittest.TestCase):
             def get_arena(self):
                 return self._arena
 
+            def get_rounds(self):
+                return {}
+
             def post_move(self, payload):
                 self.posted.append(payload)
 

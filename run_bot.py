@@ -97,13 +97,6 @@ def main(argv: list[str] | None = None) -> int:
              base_url, args.dry_run, args.max_turns)
 
     client = GameClient(base_url, token, timeout=args.timeout)
-    try:
-        rounds = client.get_rounds()
-        log.info("rounds: %s", rounds)
-    except Exception as exc:
-        log.warning("could not fetch /api/rounds at startup: %r "
-                    "(continuing; the main loop will resync)", exc)
-
     runner = Runner(client, Strategy(), dry_run=args.dry_run,
                     max_turns=args.max_turns,
                     wait_for_round=not args.no_wait,
