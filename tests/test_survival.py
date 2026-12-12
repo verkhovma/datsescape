@@ -67,7 +67,7 @@ class SurvivalTests(unittest.TestCase):
             for t, x in enumerate(sequence, 1):
                 strategy.plan_turn(arena(mouse(pos=(x, 5)), turn=t))
             self.assertIn("m", strategy._escape_until)
-            for t in range(len(sequence)+1, len(sequence)+7):
+            for t in range(len(sequence)+1, len(sequence)+10):
                 strategy.plan_turn(arena(mouse(pos=(10, 5)), turn=t))
             self.assertFalse(strategy._escape_until)
             strategy.plan_turn(arena(mouse(), turn=t+2))
@@ -116,7 +116,8 @@ class SurvivalTests(unittest.TestCase):
         mem.update(arena(turn=13, moves=[dict(mouseId="m", steps=2, reason="trap", alive=False)]))
         self.assertEqual(mem.walked, {(6, 5)})
         self.assertIn((7, 5), mem.suspect)
-        self.assertNotIn((7, 5), mem.traps)
+        # Lethal trap also learns its timing, not only the suspect mark.
+        self.assertEqual(mem.traps[(7, 5)].reactivate_turn, 18)
         mem.update(Arena.parse({"roundId": "next"}))
         self.assertFalse(mem.walked or mem.suspect)
 

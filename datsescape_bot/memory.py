@@ -440,6 +440,12 @@ class MapMemory:
                         self.traps[entrance] = TrapInfo(kind, arena.turn_no + 5, arena.turn_no - 1)
                     elif entrance not in last_danger and entrance not in self.ball_cells:
                         self.suspect.add(entrance)
+                        # Lethal stationary trap: learn its timing too, so
+                        # the planner blocks the cell while active instead
+                        # of only charging a soft suspect penalty that a
+                        # one-wide corridor happily overrides.
+                        self.traps[entrance] = TrapInfo("hatch", arena.turn_no + 5,
+                                                        arena.turn_no - 1)
                 continue
             blocked: Optional[Vec] = None
             if isinstance(steps, int) and 0 <= steps < len(path):

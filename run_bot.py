@@ -63,8 +63,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="team token (default: $DATS_TOKEN)")
     parser.add_argument("--max-turns", type=int, default=None,
                         help="stop after N turns (default: run forever)")
-    parser.add_argument("--strategy", choices=("balanced", "hunt"), default="balanced",
-                        help="balanced exploration or coordinated outer-ring patrol")
+    parser.add_argument("--strategy", choices=("balanced", "hunt", "farm"), default="balanced",
+                        help="balanced exploration, hunt outer-ring patrol, or farm economy with EV-gated combat")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true",
                       help="plan and log moves, but do not POST them")
@@ -114,7 +114,8 @@ def main(argv: list[str] | None = None) -> int:
 
     client = GameClient(base_url, token, timeout=args.timeout)
     log.info("strategy: %s", args.strategy)
-    runner = Runner(client, Strategy(hunt=args.strategy == "hunt"), dry_run=args.dry_run,
+    runner = Runner(client, Strategy(hunt=args.strategy == "hunt",
+                                     farm=args.strategy == "farm"), dry_run=args.dry_run,
                     max_turns=args.max_turns,
                     wait_for_round=not args.no_wait,
                     viz_path=viz_path if args.viz else None,

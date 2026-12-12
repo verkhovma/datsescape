@@ -35,11 +35,12 @@ def paths(mice, actions):
             for a in actions if "path" in a and 0 <= a["mouse_index"] < len(mice)}
 
 
-def compare(frames, *, hunt=False):
-    strategy = Strategy(hunt=hunt)
+def compare(frames, *, hunt=False, farm=False):
+    strategy = Strategy(hunt=hunt, farm=farm)
     stats = Counter()
     recorded, planned = {}, {}
     walked = set()
+    positions = {}
     previous = None
     inward = 0
     repeated = []
@@ -58,7 +59,10 @@ def compare(frames, *, hunt=False):
                 walked.update(cells)
         else:
             recorded = {}
+            positions = {}
         previous = arena.turn_no
+        for m in arena.mice:
+            positions.setdefault(m.id, []).append(m.position)
         # Learn only the recorded actions, never the hypothetical commands.
         strategy.memory.last_paths = recorded
         _, actions = strategy.plan_turn(arena, turns_left=frame.get("turns_left"))
@@ -84,13 +88,21 @@ def compare(frames, *, hunt=False):
             if m.hp <= 50 and "cap" not in m.equipment:
                 stats["wounded_steps"] += len(route)
                 stats["wounded_unwalked"] += sum(p not in walked for p in route)
+            trail = positions.get(m.id, [])
+            if len(trail) >= 2:
+                if route[0] == trail[-2]:
+                    stats["planned_reversals"] += 1
+                if route[-1] == trail[-2] and route[-1] != trail[-1]:
+                    stats["planned_bounce"] += 1
+                recent = set(trail[-7:-1])
+                stats["planned_recent_steps"] += sum(p in recent for p in route)
     return dict(stats, repeated_fatal_cells_on_turns=repeated, planned_inward_gain=round(inward, 1))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--round", help="Round id (latest by default)")
-    parser.add_argument("--strategy", choices=("balanced", "hunt"), default="balanced")
+    parser.add_argument("--strategy", choices=("balanced", "hunt", "farm"), default="balanced")
     args = parser.parse_args()
     path = Path(__file__).resolve().with_name(HISTORY)
     if not path.exists():
@@ -102,7 +114,8 @@ def main():
         rows = db.execute("SELECT data FROM frames WHERE round=? ORDER BY turn",
                           (args.round or latest[0],))
         frames = (json.loads(gzip.decompress(blob)) for blob, in rows)
-        print(json.dumps(compare(frames, hunt=args.strategy == "hunt"), indent=2))
+        print(json.dumps(compare(frames, hunt=args.strategy == "hunt",
+                                  farm=args.strategy == "farm"), indent=2))
 
 
 if __name__ == "__main__":
